@@ -245,6 +245,33 @@ private struct UpdateFailureBanner: View {
     }
 }
 
+private struct UpdateReadyBanner: View {
+    @ObservedObject var updater: AppUpdater
+    let openAbout: () -> Void
+
+    var body: some View {
+        if !updater.readyBannerDismissed, case .readyToInstall(let prepared) = updater.phase {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(.tint)
+                    Text("Nagi \(prepared.release.version.raw) の準備が完了しました")
+                        .font(.callout).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("再起動して適用") { updater.startUpdate() }.controlSize(.small)
+                    Button("詳細") { openAbout() }.controlSize(.small)
+                    IconButton("xmark", "通知を閉じる", size: 22) { updater.dismissReadyBanner() }
+                }
+                if let blocked = updater.installBlockedReason {
+                    Text(blocked).font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.14))
+        }
+    }
+}
+
 struct BrowserWindow: View {
     @ObservedObject var browser: Browser
     var body: some View {
@@ -257,6 +284,7 @@ struct BrowserWindow: View {
                     if browser.showFind { FindBar(browser: browser) }
                 }
                 UpdateFailureBanner(updater: browser.updater) { browser.panel = .about }
+                UpdateReadyBanner(updater: browser.updater) { browser.panel = .about }
                 if !browser.failure.isEmpty || !browser.message.isEmpty {
                     Text(browser.failure.isEmpty ? browser.message : browser.failure)
                         .font(.callout).frame(maxWidth: .infinity).padding(.vertical, 7)

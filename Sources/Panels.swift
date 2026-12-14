@@ -316,6 +316,10 @@ private struct AppUpdateRow: View {
                     }
                 }
             case .readyToInstall(let prepared):
+                if let blocked = updater.installBlockedReason ?? updater.eligibility.reason {
+                    Text(blocked).font(.callout).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
                     Button("再起動して適用") { updater.startUpdate() }
                         .buttonStyle(.borderedProminent)

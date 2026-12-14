@@ -453,11 +453,95 @@ struct PreparedUpdate: Equatable, Sendable {
     let stagingRoot: URL
 }
 
+final class FileLock {
+    private var fd: Int32
+
+    private init(fd: Int32) {
+        self.fd = fd
+    }
+
+    static func acquireExclusiveNonBlocking(at url: URL) -> FileLock? {
+        let parent = url.deletingLastPathComponent()
+        guard CodeSignatureInspector.isRealDirectory(parent) else { return nil }
+        let fd = open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return nil
+        }
+        return FileLock(fd: fd)
+    }
+
+    func release() {
+        guard fd >= 0 else { return }
+        close(fd)
+        fd = -1
+    }
+
+    deinit {
+        release()
+    }
+}
+
+struct TargetSnapshot: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let executableDevice: dev_t
+    let executableInode: ino_t
+    let bundleID: String
+    let version: AppVersion
+    let plistDigest: Data
+
+    static func capture(at appURL: URL) -> TargetSnapshot? {
+        var dirStat = stat()
+        guard lstat(appURL.path, &dirStat) == 0,
+            (dirStat.st_mode & S_IFMT) == S_IFDIR,
+            let info = CodeSignatureInspector.readBundleInfo(at: appURL)
+        else { return nil }
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        let execURL = appURL.appendingPathComponent("Contents/MacOS/\(info.executable)")
+        var execStat = stat()
+        guard lstat(execURL.path, &execStat) == 0,
+            (execStat.st_mode & S_IFMT) == S_IFREG,
+            let plistData = try? Data(contentsOf: plistURL)
+        else { return nil }
+        let digest = Data(SHA256.hash(data: plistData))
+        return TargetSnapshot(
+            device: dirStat.st_dev,
+            inode: dirStat.st_ino,
+            executableDevice: execStat.st_dev,
+            executableInode: execStat.st_ino,
+            bundleID: info.bundleID,
+            version: info.version,
+            plistDigest: digest)
+    }
+}
+
 enum UpdateInstaller {
     static let helperFlag = "--apply-update"
 
     static func updatesDirectory(in storeDirectory: URL) -> URL {
         storeDirectory.appendingPathComponent("Updates", isDirectory: true)
+    }
+
+    static func installLockURL(in storeDirectory: URL) -> URL {
+        updatesDirectory(in: storeDirectory).appendingPathComponent(".install.lock")
+    }
+
+    static func stagingLockURL(in stagingRoot: URL) -> URL {
+        stagingRoot.appendingPathComponent(".in-use.lock")
+    }
+
+    static func isStagingInUse(_ stagingRoot: URL) -> Bool {
+        let lockURL = stagingLockURL(in: stagingRoot)
+        guard FileManager.default.fileExists(atPath: lockURL.path) else { return false }
+        let fd = open(lockURL.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return true }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            return false
+        }
+        return true
     }
 
     static func lastFailureURL(in storeDirectory: URL) -> URL {
@@ -493,7 +577,7 @@ enum UpdateInstaller {
         else { return }
         for name in items where name.hasPrefix("staging-") {
             let item = root.appendingPathComponent(name, isDirectory: true)
-            if item.path == active?.path { continue }
+            if item.path == active?.path || isStagingInUse(item) { continue }
             try? FileManager.default.removeItem(at: item)
         }
     }
@@ -605,15 +689,49 @@ enum UpdateInstaller {
             prepared.release.version.raw,
         ]
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
+        let readyPipe = Pipe()
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = readyPipe
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
-            return true
         } catch {
+            try? readyPipe.fileHandleForWriting.close()
+            try? readyPipe.fileHandleForReading.close()
             return false
         }
+        try? readyPipe.fileHandleForWriting.close()
+        // ヘルパーがステージング領域の排他リースを取得したことを親の終了前に確認する。
+        let reader = readyPipe.fileHandleForReading
+        let semaphore = DispatchSemaphore(value: 0)
+        final class AckBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func set(_ value: Data) {
+                lock.lock()
+                data = value
+                lock.unlock()
+            }
+            func get() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return data
+            }
+        }
+        let ackBox = AckBox()
+        DispatchQueue.global().async {
+            defer {
+                try? reader.close()
+                semaphore.signal()
+            }
+            ackBox.set(reader.readDataToEndOfFile())
+        }
+        if semaphore.wait(timeout: .now() + 5) == .timedOut {
+            if process.isRunning { process.terminate() }
+            return false
+        }
+        return String(data: ackBox.get(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "OK"
     }
 
     enum ProcessWaitResult: Equatable, Sendable {
@@ -625,6 +743,14 @@ enum UpdateInstaller {
     struct ReplaceFailure: Error, Equatable {
         let message: String
         let oldAppAvailable: Bool
+    }
+
+    private static func signalHelperReady() {
+        let bytes = Array("OK\n".utf8)
+        _ = bytes.withUnsafeBytes { ptr in
+            write(STDOUT_FILENO, ptr.baseAddress, ptr.count)
+        }
+        close(STDOUT_FILENO)
     }
 
     @discardableResult
@@ -647,6 +773,13 @@ enum UpdateInstaller {
             errorFile.deletingLastPathComponent().lastPathComponent == "Updates"
         else { return 2 }
 
+        guard let stagingLock = FileLock.acquireExclusiveNonBlocking(at: stagingLockURL(in: stagingRoot)) else {
+            recordFailure("アップデート用の一時領域を確保できなかったため中止しました。", to: errorFile)
+            return 1
+        }
+        defer { stagingLock.release() }
+        signalHelperReady()
+
         switch waitForProcessExit(pid: parentPID, timeout: 30) {
         case .exited:
             break
@@ -664,12 +797,14 @@ enum UpdateInstaller {
         Thread.sleep(forTimeInterval: 0.25)
         try? FileManager.default.removeItem(at: errorFile)
 
+        let lockURL = errorFile.deletingLastPathComponent().appendingPathComponent(".install.lock")
         do {
             try replaceBundleAndRelaunch(
                 stagedApp: stagedApp,
                 targetApp: targetApp,
                 stagingRoot: stagingRoot,
-                expectedVersion: expectedVersion)
+                expectedVersion: expectedVersion,
+                installLockURL: lockURL)
             return 0
         } catch let failure as ReplaceFailure {
             recordFailure(failure.message, to: errorFile)
@@ -702,18 +837,32 @@ enum UpdateInstaller {
         targetApp: URL,
         stagingRoot: URL,
         expectedVersion: AppVersion,
+        installLockURL: URL? = nil,
         supportsSwapRenaming: (URL) -> Bool = defaultSupportsSwapRenaming,
         copyBundle: (URL, URL) throws -> Void = defaultCopyBundle,
         verifyIncoming: (URL, URL, AppVersion) throws -> Void = defaultVerifyIncoming,
         swapBundles: (URL, URL) -> Bool = defaultSwapBundles,
         relaunch: (URL) -> Bool = { relaunchApplication(at: $0) }
     ) throws {
+        var installLock: FileLock?
+        if let installLockURL {
+            guard let lock = FileLock.acquireExclusiveNonBlocking(at: installLockURL) else {
+                throw ReplaceFailure(
+                    message: "別のアップデート処理が進行中のため、アップデートを中止しました。",
+                    oldAppAvailable: true)
+            }
+            installLock = lock
+        }
+        defer { installLock?.release() }
+
         let fm = FileManager.default
+        guard CodeSignatureInspector.isRealDirectory(targetApp) else {
+            throw ReplaceFailure(message: "置き換え対象のアプリが見つかりません。", oldAppAvailable: false)
+        }
         guard CodeSignatureInspector.isRealDirectory(stagedApp),
-            CodeSignatureInspector.isRealDirectory(targetApp),
             stagedApp.standardizedFileURL.path != targetApp.standardizedFileURL.path
         else {
-            throw ReplaceFailure(message: "置き換え対象のアプリが見つかりません。", oldAppAvailable: false)
+            throw ReplaceFailure(message: "アップデート用のファイルが見つかりません。", oldAppAvailable: true)
         }
         let parentDir = targetApp.deletingLastPathComponent()
         guard CodeSignatureInspector.isRealDirectory(parentDir),
@@ -726,6 +875,9 @@ enum UpdateInstaller {
             throw ReplaceFailure(
                 message: "現在の保存先のボリュームは安全な自動置き換えに対応していません。GitHub Releases から手動で更新してください。",
                 oldAppAvailable: true)
+        }
+        guard let expectedTarget = TargetSnapshot.capture(at: targetApp) else {
+            throw ReplaceFailure(message: "現在のアプリ情報を確認できませんでした。", oldAppAvailable: true)
         }
         let token = UUID().uuidString
         let incoming = parentDir.appendingPathComponent(".Nagi.update-\(token).app", isDirectory: true)
@@ -741,6 +893,19 @@ enum UpdateInstaller {
         guard swapBundles(incoming, targetApp) else {
             try? fm.removeItem(at: incoming)
             throw ReplaceFailure(message: "新しいアプリと現在のアプリを置き換えられませんでした。", oldAppAvailable: true)
+        }
+        // 交換直後に、実際に取り出された対象が検証前と同一か確認する。
+        // 外部処理で別版へ置き換わっていた場合は即座に元へ戻し、上書き・削除を防ぐ。
+        guard TargetSnapshot.capture(at: incoming) == expectedTarget else {
+            if swapBundles(incoming, targetApp) {
+                try? fm.removeItem(at: incoming)
+                throw ReplaceFailure(
+                    message: "更新前に対象のアプリが変更されたため、アップデートを中止しました。",
+                    oldAppAvailable: true)
+            }
+            throw ReplaceFailure(
+                message: "更新前に対象のアプリが変更され、元の状態への復元にも失敗しました。",
+                oldAppAvailable: false)
         }
         // 交換後、incoming が旧版になる。新版の起動依頼が成功してから旧版を削除する。
         guard relaunch(targetApp) else {

@@ -15,6 +15,112 @@ private final class LockedState<Value>: @unchecked Sendable {
     }
 }
 
+private final class PrepareGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var started = false
+    private var startedContinuation: CheckedContinuation<Bool, Never>?
+    private var released = false
+    private var cancelled = false
+    private var releaseContinuation: CheckedContinuation<Void, Error>?
+
+    func markStarted() {
+        let cont: CheckedContinuation<Bool, Never>? = withLock {
+            started = true
+            let current = startedContinuation
+            startedContinuation = nil
+            return current
+        }
+        cont?.resume(returning: true)
+    }
+
+    func waitUntilStarted(timeoutSeconds: Double = 5) async -> Bool {
+        let timer = Task.detached { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+            self?.timeoutStartWait()
+        }
+        defer { timer.cancel() }
+        return await withCheckedContinuation { continuation in
+            let alreadyStarted: Bool = withLock {
+                if started { return true }
+                startedContinuation = continuation
+                return false
+            }
+            if alreadyStarted { continuation.resume(returning: true) }
+        }
+    }
+
+    private func timeoutStartWait() {
+        let cont: CheckedContinuation<Bool, Never>? = withLock {
+            let current = startedContinuation
+            startedContinuation = nil
+            return current
+        }
+        cont?.resume(returning: false)
+    }
+
+    func waitForReleaseOrCancel() async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                enum Action { case wait, release, cancel }
+                let action: Action = withLock {
+                    if cancelled { return .cancel }
+                    if released { return .release }
+                    releaseContinuation = cont
+                    return .wait
+                }
+                switch action {
+                case .wait: break
+                case .release: cont.resume()
+                case .cancel: cont.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let cont: CheckedContinuation<Void, Error>? = withLock {
+                cancelled = true
+                let current = releaseContinuation
+                releaseContinuation = nil
+                return current
+            }
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    func release() {
+        let cont: CheckedContinuation<Void, Error>? = withLock {
+            released = true
+            let current = releaseContinuation
+            releaseContinuation = nil
+            return current
+        }
+        cont?.resume()
+    }
+
+    private func withLock<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+}
+
+private func portableSwapDirectories(_ first: URL, _ second: URL) -> Bool {
+    let fm = FileManager.default
+    let temp = first.deletingLastPathComponent().appendingPathComponent(
+        ".swap-\(UUID().uuidString)", isDirectory: true)
+    do {
+        try fm.moveItem(at: first, to: temp)
+        do {
+            try fm.moveItem(at: second, to: first)
+            try fm.moveItem(at: temp, to: second)
+            return true
+        } catch {
+            try? fm.moveItem(at: temp, to: first)
+            return false
+        }
+    } catch {
+        return false
+    }
+}
+
 private func makeMockApp(
     at appURL: URL,
     bundleID: String = "local.nagi.desktop",
@@ -404,9 +510,19 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     let storeDir = work.appendingPathComponent("Store", isDirectory: true)
     try fm.createDirectory(at: storeDir, withIntermediateDirectories: true)
     let staleStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
+    let lockedStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
     let keepStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
+    let stagingLease = FileLock.acquireExclusiveNonBlocking(at: UpdateInstaller.stagingLockURL(in: lockedStaging))
+    check(stagingLease != nil && UpdateInstaller.isStagingInUse(lockedStaging), "ステージングの使用権ロックを取得")
     UpdateInstaller.cleanupOldStaging(in: storeDir, keeping: keepStaging)
-    check(!fm.fileExists(atPath: staleStaging.path) && fm.fileExists(atPath: keepStaging.path), "古い一時領域のみ削除")
+    check(
+        !fm.fileExists(atPath: staleStaging.path) && fm.fileExists(atPath: keepStaging.path)
+            && fm.fileExists(atPath: lockedStaging.path),
+        "古い領域のみ削除し、保持中とヘルパー使用中のステージングを保護")
+    stagingLease?.release()
+    check(!UpdateInstaller.isStagingInUse(lockedStaging), "リース解放後は使用中ではない")
+    UpdateInstaller.cleanupOldStaging(in: storeDir, keeping: keepStaging)
+    check(!fm.fileExists(atPath: lockedStaging.path), "リース解放後は古いステージングを削除")
 
     let errorFile = UpdateInstaller.lastFailureURL(in: storeDir)
     UpdateInstaller.recordFailure("署名を確認できませんでした。", to: errorFile)
@@ -420,6 +536,62 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     let stagedNewApp = keepStaging.appendingPathComponent("Nagi.app", isDirectory: true)
     try makeMockApp(at: stagedNewApp, version: "0.2.0", marker: "new-version")
 
+    // 対象欠落と候補欠落を区別する
+    let missingTarget = installDir.appendingPathComponent("Missing.app", isDirectory: true)
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: missingTarget,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            swapBundles: portableSwapDirectories,
+            relaunch: { _ in true })
+        check(false, "対象欠落は失敗する")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(!error.oldAppAvailable, "対象アプリ欠落時は oldAppAvailable = false")
+    }
+    let missingCandidate = keepStaging.appendingPathComponent("MissingCandidate.app", isDirectory: true)
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: missingCandidate,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            swapBundles: portableSwapDirectories,
+            relaunch: { _ in true })
+        check(false, "候補欠落は失敗する")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(error.oldAppAvailable, "対象が有効で候補のみ欠落時は旧版を再起動可能にする")
+    }
+
+    // 排他ロック取得中は別の更新処理を拒否する
+    let lockURL = UpdateInstaller.installLockURL(in: storeDir)
+    let activeInstallLock = FileLock.acquireExclusiveNonBlocking(at: lockURL)
+    check(activeInstallLock != nil, "インストール排他ロックを取得")
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            installLockURL: lockURL,
+            supportsSwapRenaming: { _ in true },
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            swapBundles: portableSwapDirectories,
+            relaunch: { _ in true })
+        check(false, "排他ロック中は同時置換を拒否")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(error.oldAppAvailable, "排他ロック競合時は旧版を保持して中止")
+    }
+    activeInstallLock?.release()
+
     // 交換非対応ボリュームでは現行版を触らずに拒否
     do {
         try UpdateInstaller.replaceBundleAndRelaunch(
@@ -430,21 +602,24 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             supportsSwapRenaming: { _ in false },
             copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
             verifyIncoming: { _, _, _ in },
+            swapBundles: portableSwapDirectories,
             relaunch: { _ in true })
         check(false, "交換非対応ボリュームでは置換を中止")
     } catch let error as UpdateInstaller.ReplaceFailure {
         check(error.oldAppAvailable, "交換非対応ボリュームでは旧版が利用可能のまま中止")
     }
 
-    // 検証失敗時は元のアプリを保持し、残骸を残さない
+    // 検証失敗時は元のアプリを保持し、残骸を残さない（FS 非依存の注入で検証）
     do {
         try UpdateInstaller.replaceBundleAndRelaunch(
             stagedApp: stagedNewApp,
             targetApp: targetApp,
             stagingRoot: keepStaging,
             expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
             copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
             verifyIncoming: { _, _, _ in throw UpdateError.invalidSignature },
+            swapBundles: portableSwapDirectories,
             relaunch: { _ in true })
         check(false, "置換直前の再検証失敗で中止")
     } catch let error as UpdateError {
@@ -454,15 +629,57 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     let leftovers = try fm.contentsOfDirectory(atPath: installDir.path).filter { $0.hasPrefix(".Nagi.") }
     check(stillOld == "old-version" && leftovers.isEmpty, "失敗時は旧アプリ無傷で一時ファイルも残さない")
 
-    // 新版の起動失敗時は RENAME_SWAP で旧版へ復元し、壊れた新版を削除する
+    // 再検証後に外部処理が対象を別版 (0.3.0) に差し替えた場合は検知して復元し、削除しない
+    let externalApp = work.appendingPathComponent("External030.app", isDirectory: true)
+    try makeMockApp(at: externalApp, version: "0.3.0", marker: "external-0.3.0")
+    var injectedExternal = false
+    var relaunchCalledAfterMismatch = false
     do {
         try UpdateInstaller.replaceBundleAndRelaunch(
             stagedApp: stagedNewApp,
             targetApp: targetApp,
             stagingRoot: keepStaging,
             expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
             copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
             verifyIncoming: { _, _, _ in },
+            swapBundles: { first, second in
+                if !injectedExternal {
+                    injectedExternal = true
+                    try? fm.removeItem(at: second)
+                    try? fm.copyItem(at: externalApp, to: second)
+                }
+                return portableSwapDirectories(first, second)
+            },
+            relaunch: { _ in
+                relaunchCalledAfterMismatch = true
+                return true
+            })
+        check(false, "外部置換を検知して中止")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(error.oldAppAvailable && !relaunchCalledAfterMismatch, "外部変更時は起動せず自動復元する")
+    }
+    let preservedExternal = try String(
+        contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    let leftoversAfterExternal = try fm.contentsOfDirectory(atPath: installDir.path).filter {
+        $0.hasPrefix(".Nagi.")
+    }
+    check(preservedExternal == "external-0.3.0" && leftoversAfterExternal.isEmpty, "外部が配置した 0.3.0 を維持して候補のみ削除")
+    // 次テストのために targetApp を 0.1.0 に戻す
+    try fm.removeItem(at: targetApp)
+    try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
+
+    // 新版の起動失敗時は旧版へ復元し、壊れた新版を削除する
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            swapBundles: portableSwapDirectories,
             relaunch: { _ in false })
         check(false, "新版起動失敗時はロールバックして失敗を返す")
     } catch let error as UpdateInstaller.ReplaceFailure {
@@ -485,6 +702,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             targetApp: targetApp,
             stagingRoot: keepStaging,
             expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
             copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
             verifyIncoming: { _, _, _ in },
             swapBundles: { first, second in
@@ -492,7 +710,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
                     c += 1
                     return c
                 }
-                if count == 1 { return UpdateInstaller.defaultSwapBundles(first, second) }
+                if count == 1 { return portableSwapDirectories(first, second) }
                 return false
             },
             relaunch: { _ in false })
@@ -504,20 +722,22 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         $0.hasPrefix(".Nagi.update-")
     }
     check(preservedBackups.count == 1, "ロールバック失敗時は旧版バックアップを消さずに残す")
-    // 次テストのために状態を旧版へ戻して掃除
     let backupURL = installDir.appendingPathComponent(preservedBackups[0], isDirectory: true)
-    check(UpdateInstaller.defaultSwapBundles(backupURL, targetApp), "テスト環境を旧版へ戻す")
+    check(portableSwapDirectories(backupURL, targetApp), "テスト環境を旧版へ戻す")
     try fm.removeItem(at: backupURL)
 
-    // 正常置換: 起動確認までは旧版バックアップが保持され、成功後に削除される
+    // 正常置換（FS 非依存注入）: 起動確認までは旧版バックアップが保持され、成功後に削除される
     var backupExistedDuringRelaunch = false
     try UpdateInstaller.replaceBundleAndRelaunch(
         stagedApp: stagedNewApp,
         targetApp: targetApp,
         stagingRoot: keepStaging,
         expectedVersion: v020!,
+        installLockURL: lockURL,
+        supportsSwapRenaming: { _ in true },
         copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
         verifyIncoming: { _, _, _ in },
+        swapBundles: portableSwapDirectories,
         relaunch: { launchedURL in
             let during = (try? fm.contentsOfDirectory(atPath: installDir.path)) ?? []
             backupExistedDuringRelaunch =
@@ -527,10 +747,52 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     let nowNew = try String(contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
     let afterLeftovers = try fm.contentsOfDirectory(atPath: installDir.path).filter { $0.hasPrefix(".Nagi.") }
     check(backupExistedDuringRelaunch, "新版の起動確認が完了するまで旧版を保持")
-    check(nowNew == "new-version" && afterLeftovers.isEmpty, "RENAME_SWAP で置換し起動成功後に旧版を削除")
+    check(nowNew == "new-version" && afterLeftovers.isEmpty, "置換し起動成功後に旧版を削除")
     check(!fm.fileExists(atPath: keepStaging.path), "置換成功後にステージングを削除")
 
-    // ヘルパー引数検証
+    // 実ボリュームが RENAME_SWAP 対応の場合のみ実際の renamex_np 動作を確認する
+    if UpdateInstaller.defaultSupportsSwapRenaming(at: targetApp) {
+        let realStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
+        let realStagedApp = realStaging.appendingPathComponent("Nagi.app", isDirectory: true)
+        try makeMockApp(at: realStagedApp, version: "0.3.0", marker: "real-swap-0.3.0")
+        let realLease = FileLock.acquireExclusiveNonBlocking(at: UpdateInstaller.stagingLockURL(in: realStaging))
+        defer { realLease?.release() }
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: realStagedApp,
+            targetApp: targetApp,
+            stagingRoot: realStaging,
+            expectedVersion: AppVersion("0.3.0")!,
+            installLockURL: lockURL,
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            relaunch: { _ in true })
+        let realSwapped = try String(
+            contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+        check(
+            realSwapped == "real-swap-0.3.0" && !fm.fileExists(atPath: realStaging.path), "実ボリュームで RENAME_SWAP が動作"
+        )
+    }
+
+    // ヘルパー起動ハンドシェイクと引数検証
+    let helperStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
+    let helperPrepared = PreparedUpdate(
+        release: parsed,
+        stagedApp: helperStaging.appendingPathComponent("Nagi.app", isDirectory: true),
+        stagingRoot: helperStaging)
+    let okHelper = work.appendingPathComponent("ok-helper.sh")
+    try Data("#!/bin/sh\nprintf 'OK\\n'\n".utf8).write(to: okHelper)
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: okHelper.path)
+    check(
+        UpdateInstaller.launchHelper(
+            prepared: helperPrepared, targetApp: targetApp, storeDirectory: storeDir, executableURL: okHelper),
+        "ヘルパーの OK 応答で起動ハンドシェイクが成功")
+    check(
+        !UpdateInstaller.launchHelper(
+            prepared: helperPrepared, targetApp: targetApp, storeDirectory: storeDir,
+            executableURL: URL(fileURLWithPath: "/usr/bin/false")),
+        "ヘルパーが OK を返さない場合は起動失敗と判定")
+    try? fm.removeItem(at: helperStaging)
+
     check(UpdateInstaller.handleHelperInvocationIfNeeded(arguments: ["Nagi"]) == nil, "通常起動はヘルパー扱いしない")
     check(
         UpdateInstaller.handleHelperInvocationIfNeeded(
@@ -541,7 +803,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             == 2,
         "不正なパスのヘルパー引数を拒否")
 
-    // 9. AppUpdater 状態マシン（非同期・DI・決定論的同期）
+    // 9. AppUpdater 状態マシン（非同期・DI・試行ごとの分離ゲート）
     let suiteName = "local.nagi.updater.test.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suiteName)!
     defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -552,36 +814,10 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         var fetchResult: Result<AppRelease, Error>
         var prepareCount = 0
         var prepareShouldFail = false
-        var blockPrepareUntilReleased = false
-        var startedContinuation: CheckedContinuation<Void, Never>?
-        var releaseContinuation: CheckedContinuation<Void, Error>?
-        var didStartPrepare = false
-        var didReleasePrepare = false
-        var didCancelPrepare = false
+        var eligibility: InstallEligibility = .eligible
+        var nextGate: PrepareGate?
     }
     let mock = LockedState(MockControl(fetchResult: .success(parsed)))
-    func awaitPrepareStarted() async {
-        await withCheckedContinuation { continuation in
-            let alreadyStarted = mock.withLock { state -> Bool in
-                if state.didStartPrepare {
-                    state.didStartPrepare = false
-                    return true
-                }
-                state.startedContinuation = continuation
-                return false
-            }
-            if alreadyStarted { continuation.resume() }
-        }
-    }
-    func releaseBlockedPrepare() {
-        let cont = mock.withLock { state -> CheckedContinuation<Void, Error>? in
-            state.didReleasePrepare = true
-            let c = state.releaseContinuation
-            state.releaseContinuation = nil
-            return c
-        }
-        cont?.resume()
-    }
 
     var autoNotified = [AppVersion]()
     var manualReadyNotified = [AppVersion]()
@@ -595,7 +831,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     let updater = AppUpdater(
         storeDirectory: updaterStore,
         currentVersion: v010!,
-        eligibilityProvider: { .eligible },
+        eligibilityProvider: { mock.withLock { $0.eligibility } },
         defaults: defaults,
         now: { clock },
         fetchRelease: {
@@ -605,47 +841,16 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             }.get()
         },
         prepareUpdate: { release, stagingRoot, onProgress, onVerifying in
-            let (block, shouldFail, startedCont) = mock.withLock {
-                state -> (Bool, Bool, CheckedContinuation<Void, Never>?) in
+            let (gate, shouldFail) = mock.withLock { state -> (PrepareGate?, Bool) in
                 state.prepareCount += 1
-                let cont = state.startedContinuation
-                state.startedContinuation = nil
-                if cont == nil { state.didStartPrepare = true }
-                return (state.blockPrepareUntilReleased, state.prepareShouldFail, cont)
+                let currentGate = state.nextGate
+                state.nextGate = nil
+                return (currentGate, state.prepareShouldFail)
             }
             onProgress(50, release.dmgSize)
-            startedCont?.resume()
-            if block {
-                try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                        enum Action { case wait, release, cancel }
-                        let action = mock.withLock { state -> Action in
-                            if state.didCancelPrepare {
-                                state.didCancelPrepare = false
-                                return .cancel
-                            }
-                            if state.didReleasePrepare {
-                                state.didReleasePrepare = false
-                                return .release
-                            }
-                            state.releaseContinuation = cont
-                            return .wait
-                        }
-                        switch action {
-                        case .wait: break
-                        case .release: cont.resume()
-                        case .cancel: cont.resume(throwing: CancellationError())
-                        }
-                    }
-                } onCancel: {
-                    let cont = mock.withLock { state -> CheckedContinuation<Void, Error>? in
-                        state.didCancelPrepare = true
-                        let c = state.releaseContinuation
-                        state.releaseContinuation = nil
-                        return c
-                    }
-                    cont?.resume(throwing: CancellationError())
-                }
+            gate?.markStarted()
+            if let gate {
+                try await gate.waitForReleaseOrCancel()
             }
             try Task.checkCancellation()
             onVerifying()
@@ -678,15 +883,15 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     for _ in 0..<50 where updater.phase == .checking { try await Task.sleep(nanoseconds: 10_000_000) }
     check(mock.withLock { $0.fetchCount } == 2 && autoNotified == [v020!], "同バージョンの自動通知は重複させない")
 
-    // ダウンロード中のキャンセル（固定スリープなしの決定論的同期）
-    mock.withLock { state in
-        state.blockPrepareUntilReleased = true
-        state.didStartPrepare = false
-        state.didReleasePrepare = false
-        state.didCancelPrepare = false
-    }
+    // 開始通知が来ない場合は期限切れで待機を終了することを確認
+    let neverStarted = PrepareGate()
+    check(await !neverStarted.waitUntilStarted(timeoutSeconds: 0.02), "準備が始まらない待機は期限切れで false を返す")
+
+    // ダウンロード中のキャンセル（試行専用ゲート + 期限付き待機で完全決定論的に検証）
+    let cancelGate = PrepareGate()
+    mock.withLock { $0.nextGate = cancelGate }
     updater.startUpdate()
-    await awaitPrepareStarted()
+    check(await cancelGate.waitUntilStarted(timeoutSeconds: 5), "キャンセル検証の準備処理が開始された")
     updater.cancelDownload()
     check(updater.phase == .available(parsed), "ダウンロードキャンセル後に available へ戻る")
     let afterCancel =
@@ -694,27 +899,55 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         ?? []
     check(!afterCancel.contains(where: { $0.hasPrefix("staging-") }), "キャンセル時に一時フォルダを削除")
 
-    // ダウンロード中に About を閉じた場合は、完了しても自動再起動せず readyToInstall で待つ
-    mock.withLock { state in
-        state.blockPrepareUntilReleased = true
-        state.didStartPrepare = false
-        state.didReleasePrepare = false
-        state.didCancelPrepare = false
-    }
+    // ダウンロード中に About を閉じた場合は、別試行のゲートで完了しても自動再起動せず readyToInstall で待つ
+    let manualGate = PrepareGate()
+    mock.withLock { $0.nextGate = manualGate }
     updater.startUpdate()
-    await awaitPrepareStarted()
+    check(await manualGate.waitUntilStarted(timeoutSeconds: 5), "手動待機検証の準備処理が開始された")
     updater.deferAutomaticRestart()
-    releaseBlockedPrepare()
+    manualGate.release()
     for _ in 0..<50 where updater.isBusy { try await Task.sleep(nanoseconds: 10_000_000) }
     if case .readyToInstall(let prepared) = updater.phase {
         check(
-            prepared.release == parsed && restartRequests == 0 && manualReadyNotified == [v020!],
-            "About を閉じた後は準備完了しても自動再起動せず手動操作を待つ")
+            prepared.release == parsed && restartRequests == 0 && manualReadyNotified == [v020!]
+                && !updater.readyBannerDismissed,
+            "About を閉じた後は準備完了しても自動再起動せずバナー表示状態で待つ")
     } else {
         check(false, "About を閉じた後の準備完了で readyToInstall へ遷移")
     }
+    updater.dismissReadyBanner()
+    check(updater.readyBannerDismissed, "準備完了バナーを閉じられる")
+
+    // 一時的な権限不足で「再起動して適用」しても準備済み候補とステージングを失わない
+    let countBeforeBlocked = mock.withLock { $0.prepareCount }
+    mock.withLock { $0.eligibility = .notWritable }
+    updater.startUpdate()
+    if case .readyToInstall(let kept) = updater.phase {
+        check(
+            kept.release == parsed && updater.installBlockedReason != nil
+                && fm.fileExists(atPath: kept.stagingRoot.path) && restartRequests == 0,
+            "一時的な権限不足でも readyToInstall とステージングを保持して理由を表示")
+    } else {
+        check(false, "一時的な権限不足で failed へ遷移して候補を失わない")
+    }
+    // 権限回復後は再ダウンロードせずそのまま適用へ進める
+    mock.withLock { $0.eligibility = .eligible }
+    updater.startUpdate()
+    check(
+        updater.phase == .installing(parsed) && updater.installBlockedReason == nil
+            && mock.withLock { $0.prepareCount } == countBeforeBlocked && restartRequests == 1,
+        "権限回復後は再ダウンロードせず準備済み候補で再起動を要求")
+    updater.cancelPendingRestart()
+
+    // 権限不足のままでも破棄できる
+    mock.withLock { $0.eligibility = .notWritable }
+    updater.startUpdate()
+    check(updater.installBlockedReason != nil, "再度権限不足を検出")
     updater.discardPreparedUpdate()
-    mock.withLock { $0.blockPrepareUntilReleased = false }
+    check(
+        updater.phase == .available(parsed) && updater.installBlockedReason == nil,
+        "権限不足の拒否表示中でも準備済み候補を破棄できる")
+    mock.withLock { $0.eligibility = .eligible }
 
     // 準備失敗時はステージングを削除して failed へ遷移
     mock.withLock { $0.prepareShouldFail = true }
@@ -734,7 +967,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     mock.withLock { $0.prepareShouldFail = false }
     updater.startUpdate()
     for _ in 0..<50 where updater.phase != .installing(parsed) { try await Task.sleep(nanoseconds: 10_000_000) }
-    check(restartRequests == 1 && updater.phase == .installing(parsed), "About を開いたまま完了すれば自動で再起動を要求")
+    check(restartRequests == 2 && updater.phase == .installing(parsed), "About を開いたまま完了すれば自動で再起動を要求")
     updater.cancelPendingRestart()
     if case .readyToInstall(let prepared) = updater.phase {
         check(prepared.release == parsed && updater.consumePendingInstall() == nil, "キャンセル時は終了時適用を解除")
@@ -744,7 +977,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     // 破棄操作の検証（readyToInstall 状態から破棄して再取得できること）
     let countBeforeReuse = mock.withLock { $0.prepareCount }
     updater.startUpdate()
-    check(mock.withLock { $0.prepareCount } == countBeforeReuse && restartRequests == 2, "準備済みから再ダウンロードなしで再起動を要求")
+    check(mock.withLock { $0.prepareCount } == countBeforeReuse && restartRequests == 3, "準備済みから再ダウンロードなしで再起動を要求")
     updater.cancelPendingRestart()
     updater.discardPreparedUpdate()
     check(updater.phase == .available(parsed), "準備済みの破棄で available へ戻る")

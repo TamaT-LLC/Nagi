@@ -510,6 +510,8 @@ final class AppUpdater: ObservableObject {
     @Published private(set) var checkedAt: Date?
     @Published private(set) var eligibility: InstallEligibility
     @Published private(set) var previousInstallError: String?
+    @Published private(set) var installBlockedReason: String?
+    @Published private(set) var readyBannerDismissed = false
     @Published var automaticCheck: Bool {
         didSet {
             defaults.set(automaticCheck, forKey: Self.autoCheckKey)
@@ -591,7 +593,8 @@ final class AppUpdater: ObservableObject {
     }
 
     func begin() {
-        UpdateInstaller.cleanupOldStaging(in: storeDirectory)
+        UpdateInstaller.cleanupOldStaging(
+            in: storeDirectory, keeping: activeStagingRoot ?? preparedForInstall?.stagingRoot)
         if let failure = UpdateInstaller.consumeLastFailure(in: storeDirectory) {
             previousInstallError = failure
         }
@@ -600,6 +603,10 @@ final class AppUpdater: ObservableObject {
 
     func dismissPreviousInstallError() {
         previousInstallError = nil
+    }
+
+    func dismissReadyBanner() {
+        readyBannerDismissed = true
     }
 
     func deferAutomaticRestart() {
@@ -613,6 +620,9 @@ final class AppUpdater: ObservableObject {
 
     func refreshEligibility() {
         eligibility = eligibilityProvider()
+        if eligibility.isEligible {
+            installBlockedReason = nil
+        }
     }
 
     func check(manual: Bool = false) {
@@ -675,9 +685,12 @@ final class AppUpdater: ObservableObject {
         previousInstallError = nil
         if case .readyToInstall(let prepared) = phase {
             guard eligibility.isEligible else {
-                phase = .failed(eligibility.reason ?? "自動アップデートできません。", prepared.release)
+                // 一時的な権限不足などで準備済みの候補を失わないよう readyToInstall を維持する。
+                installBlockedReason = eligibility.reason ?? "自動アップデートできません。"
                 return
             }
+            installBlockedReason = nil
+            readyBannerDismissed = false
             autoRestartWhenReady = false
             preparedForInstall = prepared
             phase = .installing(prepared.release)
@@ -689,6 +702,8 @@ final class AppUpdater: ObservableObject {
             phase = .failed(eligibility.reason ?? "自動アップデートできません。", release)
             return
         }
+        installBlockedReason = nil
+        readyBannerDismissed = false
         UpdateInstaller.cleanupOldStaging(in: storeDirectory)
         let stagingRoot: URL
         do {
@@ -731,6 +746,8 @@ final class AppUpdater: ObservableObject {
                 }
                 self.activeStagingRoot = nil
                 self.preparedForInstall = prepared
+                self.installBlockedReason = nil
+                self.readyBannerDismissed = false
                 if self.autoRestartWhenReady {
                     self.autoRestartWhenReady = false
                     self.phase = .installing(release)
@@ -781,12 +798,16 @@ final class AppUpdater: ObservableObject {
         if case .readyToInstall(let prepared) = phase {
             try? FileManager.default.removeItem(at: prepared.stagingRoot)
             preparedForInstall = nil
+            installBlockedReason = nil
+            readyBannerDismissed = false
             phase = .available(prepared.release)
         }
     }
 
     func cancelPendingRestart() {
         guard case .installing = phase, let prepared = preparedForInstall else { return }
+        installBlockedReason = nil
+        readyBannerDismissed = false
         phase = .readyToInstall(prepared)
     }
 
