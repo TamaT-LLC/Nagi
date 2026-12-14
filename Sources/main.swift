@@ -1,0 +1,354 @@
+import SwiftUI
+
+@MainActor
+final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
+    private let store: SessionStore
+    private var browser: Browser?
+    private var window: NSWindow?
+    private var actions: [() -> Void] = []
+    private var keyMonitor: Any?
+    private var pendingLinks = [URL]()
+
+    init(store: SessionStore) {
+        self.store = store
+    }
+
+    func ready() {
+        NSApp.delegate = self
+        NSApp.setActivationPolicy(.regular)
+        let session: Session
+        do {
+            session = try store.read()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "前回のタブを読み込めません"
+            let backup = try? store.decode(store.previous)
+            alert.informativeText =
+                backup == nil
+                ? "タブの情報を保護するため起動を中止します。\n" + error.localizedDescription + "\n" + store.file.path
+                : "復元用のコピーから再開できます。読み取れないファイルは別の名前で残します。"
+            alert.addButton(withTitle: "終了")
+            if backup != nil { alert.addButton(withTitle: "コピーから復元") }
+            guard alert.runModal() == .alertSecondButtonReturn, let backup else {
+                StopChromium()
+                return
+            }
+            do {
+                try store.keepDamagedFile()
+                try store.write(backup)
+                session = backup
+            } catch {
+                NSAlert(error: error).runModal()
+                StopChromium()
+                return
+            }
+        }
+        let upgraded: Session
+        do { upgraded = try store.upgradeBookmarks(session, now: Date()) } catch {
+            NSAlert(error: error).runModal()
+            StopChromium()
+            return
+        }
+        let model = Browser(store: store, session: upgraded)
+        browser = model
+        let frame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1300, height: 830)
+        let rect = NSRect(x: 0, y: 0, width: min(1320, frame.width - 64), height: min(860, frame.height - 48))
+        let window = NSWindow(
+            contentRect: rect, styleMask: [.titled, .fullSizeContentView, .closable, .miniaturizable, .resizable],
+            backing: .buffered, defer: false)
+        self.window = window
+        model.window = window
+        model.onStopped = { [weak self] in self?.finish() }
+        SetBrowserWindow(window)
+        window.title = "Nagi"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = false
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.minSize = NSSize(width: 845, height: 550)
+        window.center()
+        window.setFrameAutosaveName("NagiWindow")
+        window.delegate = self
+        let content = NSHostingView(rootView: BrowserWindow(browser: model))
+        content.sizingOptions = []
+        window.contentView = content
+        menu(model)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        let complete = store.retryRemovals()
+        model.begin()
+        if !complete { model.toast("ゴミ箱に移せなかったスペースがあります。終了時に再試行します") }
+        openPendingLinks()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(wake),
+            name: NSWorkspace.didWakeNotification, object: nil)
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let keyWindow = NSApp.keyWindow, keyWindow.attachedSheet == nil,
+                !model.busy
+            else { return event }
+            let extra = keyWindow.delegate as? PageWindow
+            guard extra != nil || (keyWindow == self.window && model.panel == nil) else { return event }
+            let mods = event.modifierFlags.intersection([.control, .option, .command, .shift])
+            if event.keyCode == 53 && (extra?.video ?? model.fullScreen) {
+                if let extra { extra.exitVideo() } else { model.exitVideo() }
+                return nil
+            }
+            if mods == .command || mods == [.command, .shift] || mods == [.command, .option, .shift] {
+                let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                let edit =
+                    mods == .command
+                    ? Self.editKeys[key]
+                    : (key == "z" && !mods.contains(.option)
+                        ? "redo:" : (key == "v" && mods.contains(.option) ? "pasteAsPlainText:" : nil))
+                if let edit, self.editPage(edit) { return nil }
+            }
+            if let extra {
+                if event.keyCode == 53 && extra.showFind {
+                    extra.endFind()
+                    return nil
+                }
+                return event
+            }
+            if event.keyCode == 48 && (mods == .control || mods == [.control, .shift]) {
+                model.cycle(mods.contains(.shift) ? -1 : 1)
+                return nil
+            }
+            if event.keyCode == 53 && model.showFind {
+                model.endFind()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private static let editKeys = ["c": "copy:", "v": "paste:", "a": "selectAll:", "x": "cut:", "z": "undo:"]
+
+    private func editPage(_ command: String) -> Bool {
+        guard let keyWindow = NSApp.keyWindow, keyWindow.attachedSheet == nil else { return false }
+        let surface = keyWindow == window ? browser?.page : (keyWindow.delegate as? PageWindow)?.surface
+        guard let page = surface, let responder = keyWindow.firstResponder as? NSView,
+            responder.isDescendant(of: page), !(responder is NSTextView)
+        else { return false }
+        return page.edit(command)
+    }
+
+    @objc private func edit(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        if editPage(name) { return }
+        if NSApp.sendAction(NSSelectorFromString(name), to: nil, from: sender) { return }
+        if window?.isKeyWindow == false { _ = EditTool(name) }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        pendingLinks.append(contentsOf: urls.compactMap { Address.web($0.absoluteString) })
+        openPendingLinks()
+    }
+
+    private func openPendingLinks() {
+        guard let browser, !browser.busy, window?.attachedSheet == nil, !pendingLinks.isEmpty else { return }
+        let urls = pendingLinks
+        pendingLinks.removeAll()
+        window?.makeKeyAndOrderFront(nil)
+        for url in urls { browser.open(url) }
+    }
+
+    func windowDidEndSheet(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.browser?.continueSpaceRemoval()
+            self?.openPendingLinks()
+        }
+    }
+
+    func windowWillExitFullScreen(_ notification: Notification) { browser?.exitVideoFromWindow() }
+
+    @objc private func wake() { browser?.tick() }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        browser?.defaultBrowser.refresh()
+    }
+
+    @objc private func makeDefaultBrowser(_ sender: NSMenuItem) {
+        browser?.makeDefaultBrowser()
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard menuItem.action == #selector(makeDefaultBrowser(_:)), let browser else { return true }
+        menuItem.title = browser.defaultBrowser.menuTitle
+        return browser.defaultBrowser.canRequest && !browser.busy && browser.panel == nil
+    }
+
+    private func menu(_ b: Browser) {
+        let bar = NSMenu()
+        func group(_ name: String) -> NSMenu {
+            let parent = NSMenuItem()
+            let menu = NSMenu(title: name)
+            parent.submenu = menu
+            bar.addItem(parent)
+            return menu
+        }
+        func add(
+            _ menu: NSMenu, _ name: String, _ key: String, _ flags: NSEvent.ModifierFlags = [.command],
+            action: @escaping () -> Void
+        ) {
+            let item = menu.addItem(withTitle: name, action: #selector(command(_:)), keyEquivalent: key)
+            item.keyEquivalentModifierMask = flags
+            item.tag = actions.count
+            item.target = self
+            actions.append(action)
+        }
+        let app = group("Nagi")
+        add(app, "Nagi について", "") { b.panel = .about }
+        add(app, "Chromium の更新を確認…", "") {
+            b.panel = .about
+            b.checkEngine(manual: true)
+        }
+        app.addItem(
+            withTitle: b.defaultBrowser.menuTitle, action: #selector(makeDefaultBrowser(_:)), keyEquivalent: ""
+        )
+        .target = self
+        add(app, "スペースの設定…", ",") { b.panel = .editSpace }
+        add(app, "1Password と拡張機能…", "") { b.panel = .extensions }
+        add(app, "Chromium の設定…", "") { b.manage("chrome://settings/") }
+        app.addItem(.separator())
+        app.addItem(withTitle: "Nagi を隠す", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: "Nagi を終了", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let tabs = group("タブ")
+        add(tabs, "新しいタブ", "t") { b.newTab() }
+        add(tabs, "タブを閉じる", "w") { b.closeActive() }
+        add(tabs, "閉じたタブを復元", "t", [.command, .shift]) {
+            b.restoreLatest()
+        }
+        for position in 1...9 {
+            add(tabs, position == 9 ? "最後のタブに移動" : "タブ \(position) に移動", String(position)) {
+                let rows = b.space.ordered
+                let index = position == 9 ? rows.count - 1 : position - 1
+                if rows.indices.contains(index) { b.select(rows[index].id) }
+            }
+        }
+        add(tabs, "ピン留めを切り替える", "b", [.command, .shift]) { b.togglePin() }
+        add(tabs, "URL をピン留め…", "") { b.panel = .newPin }
+        add(tabs, "ピン留めしたページに戻る", "") { if let t = b.tab, t.pinned { b.returnToPin(t.id) } }
+        add(tabs, "アーカイブ", "a", [.command, .shift]) { b.panel = .archive }
+        tabs.addItem(.separator())
+        add(tabs, "Google Chrome で開く", "o", [.command, .shift]) { if let t = b.tab { b.openInChrome(t.address) } }
+        add(tabs, "URL をコピー", "c", [.command, .shift]) { if let t = b.tab { b.copyAddress(t.address) } }
+
+        add(tabs, "複製", "d", [.command, .shift]) { if let url = Address.web(b.tab?.address ?? "") { b.open(url) } }
+        add(tabs, "プリント…", "p") { b.page?.printPage() }
+        let bookmarks = group("ブックマーク")
+        add(bookmarks, "このページをブックマーク…", "d") { b.editBookmark(b.tab) }
+        add(bookmarks, "ブックマークを表示…", "b", [.command, .option]) { b.panel = .bookmarks }
+        let edit = group("編集")
+        for (name, selector, key) in [
+            ("取り消す", "undo:", "z"), ("やり直す", "redo:", "z"), ("ペーストしてスタイルを合わせる", "pasteAsPlainText:", "v"),
+            ("カット", "cut:", "x"), ("コピー", "copy:", "c"), ("ペースト", "paste:", "v"), ("すべてを選択", "selectAll:", "a"),
+        ] {
+            let entry = edit.addItem(withTitle: name, action: #selector(self.edit(_:)), keyEquivalent: key)
+            entry.representedObject = selector
+            entry.target = self
+            if selector == "redo:" { entry.keyEquivalentModifierMask = [.command, .shift] }
+            if selector == "pasteAsPlainText:" { entry.keyEquivalentModifierMask = [.command, .option, .shift] }
+        }
+        add(edit, "ページ内を検索", "f") { if b.tab != nil { b.showFind = true } }
+        let view = group("表示")
+        add(view, "アドレスバー", "l") { b.locationRequest += 1 }
+        add(view, "戻る", "[") { b.page?.goBack() }
+        add(view, "進む", "]") { b.page?.goForward() }
+        add(view, "再読み込み", "r") { b.page?.reload() }
+        add(view, "キャッシュを無視して再読み込み", "r", [.command, .shift]) { b.page?.reloadFromOrigin() }
+        add(view, "ダウンロード", "j", [.command, .shift]) { b.panel = .downloads }
+        add(view, "履歴", "y") { b.manage("chrome://history/") }
+        add(view, "閲覧データを削除…", "") { b.manage("chrome://settings/clearBrowserData") }
+        add(view, "開発者ツール", "i", [.command, .option]) { b.page?.showInspector() }
+        add(view, "サイドバーを切り替える", "s") { b.sidebar.toggle() }
+        view.addItem(.separator())
+        add(view, "拡大", "+") { b.page?.zoom(1) }
+        add(view, "縮小", "-") { b.page?.zoom(-1) }
+        add(view, "実際のサイズ", "0") { b.page?.zoom(0) }
+        let spaces = group("スペース")
+        add(spaces, "ブラウザから取り込む…", "") { b.panel = .browserImport }
+        add(spaces, "スペースを追加…", "n", [.command, .shift]) { b.panel = .newSpace }
+        add(spaces, "スペースの管理…", "") { b.panel = .spaces }
+        for i in 1...9 {
+            add(spaces, "スペース \(i) に切り替える", String(i), .control) { b.switchSpace(i - 1) }
+        }
+        let windows = group("ウインドウ")
+        windows.addItem(withTitle: "しまう", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windows.addItem(withTitle: "拡大／縮小", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
+        NSApp.windowsMenu = windows
+        NSApp.mainMenu = bar
+    }
+
+    @objc private func command(_ sender: NSMenuItem) {
+        guard window?.isKeyWindow == true else {
+            if let key = NSApp.keyWindow, key.sheetParent == nil {
+                if let extra = key.delegate as? PageWindow {
+                    extra.command(sender)
+                    return
+                }
+                let names = [
+                    "l": "IDC_FOCUS_LOCATION", "t": "IDC_NEW_TAB", "w": "IDC_CLOSE_TAB",
+                    "f": "IDC_FIND", "r": "IDC_RELOAD", "p": "IDC_PRINT",
+                ]
+                if let name = names[sender.keyEquivalent], RunToolCommand(name) { return }
+                if sender.keyEquivalent == "w" { key.performClose(nil) }
+            }
+            return
+        }
+        if browser?.panel == nil, browser?.busy == false, window?.attachedSheet == nil,
+            actions.indices.contains(sender.tag)
+        {
+            actions[sender.tag]()
+        }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        quit()
+        return false
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        window?.makeKeyAndOrderFront(nil)
+        return true
+    }
+    func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool { true }
+
+    func quit() {
+        guard let browser else {
+            StopChromium()
+            return
+        }
+        guard window?.attachedSheet == nil else {
+            if browser.panel != nil { browser.panel = nil } else { NSSound.beep() }
+            return
+        }
+        browser.shutdown()
+    }
+
+    func finish() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        window?.orderOut(nil)
+    }
+}
+
+let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("Nagi", isDirectory: true)
+let development = Bundle.main.bundleIdentifier?.hasSuffix(".development") == true
+let store = SessionStore(
+    directory: base.appendingPathComponent(development ? "Development" : "Stable", isDirectory: true))
+do { try store.prepare() } catch {
+    fputs("Nagi の保存先を作成できません。\n", stderr)
+    exit(1)
+}
+MainActor.assumeIsolated {
+    let controller = Controller(store: store)
+    if StartChromium(store.profiles.path, { controller.ready() }, { controller.quit() }) {
+        NSApp.delegate = controller
+        RunChromium()
+        // RunChromium が戻るまで Chromium は各プロファイルへ書き込むことがある。
+        _ = store.retryRemovals()
+    }
+}
