@@ -1,0 +1,32 @@
+name: Main
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Apple Silicon ビルドと署名検証
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./check.sh
+      - name: 開発版をビルド
+        run: ./build.sh
+      - name: アプリと同梱ライブラリを検証
+        shell: bash
+        run: |
+          app=dist/Nagi.app
+          codesign --verify --deep --strict --verbose=2 "$app"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/Nagi"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+          test "$(plutil -extract NagiCEFVersion raw "$app/Contents/Info.plist")" = "$(head -n 1 Engine.lock)"
+          for notice in Nagi-LICENSE.txt LICENSE.txt CREDITS.html; do
+            test -s "$app/Contents/Resources/$notice"
+          done
