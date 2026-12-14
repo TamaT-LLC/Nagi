@@ -57,7 +57,14 @@ struct Download: Identifiable {
     @Published private(set) var lastFetch: Date?
     @Published private(set) var fetching = false
     @Published private(set) var githubError: String?
-    @Published var panel: Panel?
+    @Published var panel: Panel? {
+        didSet {
+            if case .about = oldValue {
+                if case .about = panel { return }
+                updater.deferAutomaticRestart()
+            }
+        }
+    }
     @Published var sidebar = true
     @Published var locationRequest = 0
     @Published var homeRequest = 0
@@ -133,8 +140,8 @@ struct Download: Identifiable {
         self.updater.onAutomaticUpdateAvailable = { [weak self] release in
             self?.toast("Nagi \(release.version.raw) を利用できます。「Nagi について」からアップデートできます")
         }
-        self.updater.onPreviousInstallError = { [weak self] message in
-            self?.toast(message)
+        self.updater.onUpdateReadyForManualRestart = { [weak self] release in
+            self?.toast("Nagi \(release.version.raw) の準備が完了しました。「Nagi について」から再起動して適用できます")
         }
         self.updater.onReadyToRestart = { [weak self] in
             self?.restartForUpdate()
@@ -212,14 +219,10 @@ struct Download: Identifiable {
             updater.cancelPendingRestart()
             return
         }
-        guard case .about = panel else {
-            let version = updater.availableRelease?.version.raw ?? ""
-            updater.cancelPendingRestart()
-            toast("Nagi \(version) の準備が完了しました。「Nagi について」から再起動して適用できます")
-            return
-        }
         pendingUpdateRestart = true
-        panel = nil
+        if panel != nil {
+            panel = nil
+        }
         DispatchQueue.main.async { [weak self] in
             self?.continueUpdateRestart()
         }
@@ -345,6 +348,7 @@ struct Download: Identifiable {
             return
         }
         if !forUpdate {
+            pendingUpdateRestart = false
             updater.cancelPendingRestart()
         }
         restartAfterShutdown = forUpdate

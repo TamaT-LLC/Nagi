@@ -11,12 +11,13 @@ struct AppVersion: Equatable, Comparable, Sendable, CustomStringConvertible {
     var raw: String { "\(major).\(minor).\(patch)" }
     var description: String { raw }
 
-    init?(_ string: String, allowPrefixV: Bool = true) {
+    init?(_ string: String, requirePrefixV: Bool = false) {
         guard !string.isEmpty, string.utf8.count < 64, !string.contains(where: { $0.isWhitespace }) else {
             return nil
         }
         let body: Substring
-        if allowPrefixV && string.hasPrefix("v") {
+        if requirePrefixV {
+            guard string.hasPrefix("v") else { return nil }
             body = string.dropFirst()
         } else {
             body = string[...]
@@ -44,7 +45,7 @@ struct AppVersion: Equatable, Comparable, Sendable, CustomStringConvertible {
 
     static var current: AppVersion? {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String).flatMap {
-            AppVersion($0, allowPrefixV: false)
+            AppVersion($0, requirePrefixV: false)
         }
     }
 }
@@ -137,6 +138,7 @@ enum InstallEligibility: Equatable, Sendable {
     case developmentBuild
     case translocated
     case readOnlyVolume
+    case unsupportedVolume
     case symlinkBundle
     case notWritable
     case unsigned
@@ -153,6 +155,8 @@ enum InstallEligibility: Equatable, Sendable {
             return "Nagi.app を「アプリケーション」フォルダへ移動してからアップデートしてください。"
         case .readOnlyVolume:
             return "読み取り専用の場所から起動しているため自動アップデートできません。「アプリケーション」フォルダへコピーしてからやり直してください。"
+        case .unsupportedVolume:
+            return "現在の保存先のボリュームは安全な自動置き換えに対応していません。「アプリケーション」フォルダへ移動するか、GitHub Releases から手動で更新してください。"
         case .symlinkBundle:
             return "シンボリックリンク経由で起動しているため自動アップデートできません。"
         case .notWritable:
@@ -167,6 +171,7 @@ enum InstallEligibility: Equatable, Sendable {
         bundleIdentifier: String? = Bundle.main.bundleIdentifier,
         hasValidTeamID: (() -> Bool)? = nil,
         isReadOnlyVolume: ((URL) -> Bool)? = nil,
+        supportsSwapRenaming: ((URL) -> Bool)? = nil,
         isWritable: ((String) -> Bool)? = nil
     ) -> InstallEligibility {
         guard let identifier = bundleIdentifier, !identifier.hasSuffix(".development") else {
@@ -178,6 +183,10 @@ enum InstallEligibility: Equatable, Sendable {
             isReadOnlyVolume?(bundleURL)
             ?? ((try? bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true)
         if readOnly { return .readOnlyVolume }
+        let supportsSwap =
+            supportsSwapRenaming?(bundleURL)
+            ?? UpdateInstaller.defaultSupportsSwapRenaming(at: bundleURL)
+        if !supportsSwap { return .unsupportedVolume }
         let writableCheck = isWritable ?? { FileManager.default.isWritableFile(atPath: $0) }
         let parent = bundleURL.deletingLastPathComponent()
         if isSymbolicLink(parent) || !writableCheck(parent.path) || !writableCheck(bundleURL.path) {
@@ -305,12 +314,25 @@ enum CodeSignatureInspector {
         return status == errSecSuccess
     }
 
-    static func defaultGatekeeperCheck(at appURL: URL) -> Bool {
+    private struct SyspolicyReport: Decodable {
+        struct Issue: Decodable {}
+        var output: [Issue]
+    }
+
+    static func parseSyspolicyDistributionOutput(_ data: Data) -> Bool {
+        guard let report = try? JSONDecoder().decode(SyspolicyReport.self, from: data) else {
+            return false
+        }
+        return report.output.isEmpty
+    }
+
+    // ローカルの Gatekeeper 緩和設定に依存せず、Apple の公証チケットと配布要件を検証する。
+    static func defaultNotarizationCheck(at appURL: URL) -> Bool {
         let result = ProcessRunner.run(
-            executable: "/usr/sbin/spctl",
-            arguments: ["--assess", "--type", "execute", "--verbose=2", appURL.path],
-            timeout: 30)
-        return result.exitCode == 0
+            executable: "/usr/bin/syspolicy_check",
+            arguments: ["distribution", "--json", appURL.path],
+            timeout: 60)
+        return result.exitCode == 0 && parseSyspolicyDistributionOutput(result.stdout)
     }
 
     static func readBundleInfo(
@@ -325,7 +347,7 @@ enum CodeSignatureInspector {
             let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
             let bundleID = plist["CFBundleIdentifier"] as? String,
             let versionString = plist["CFBundleShortVersionString"] as? String,
-            let version = AppVersion(versionString, allowPrefixV: false),
+            let version = AppVersion(versionString, requirePrefixV: false),
             let executable = plist["CFBundleExecutable"] as? String,
             !executable.isEmpty, !executable.contains("/"), executable != ".", executable != ".."
         else { return nil }
@@ -340,7 +362,7 @@ enum CodeSignatureInspector {
         currentVersion: AppVersion,
         osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
         codeValidityCheck: (URL, String) -> Bool = defaultCodeValidityCheck,
-        gatekeeperCheck: (URL) -> Bool = defaultGatekeeperCheck
+        notarizationCheck: (URL) -> Bool = defaultNotarizationCheck
     ) throws {
         guard let info = readBundleInfo(at: appURL) else { throw UpdateError.invalidArchive }
         guard info.bundleID == expected.bundleID else { throw UpdateError.invalidSignature }
@@ -358,7 +380,7 @@ enum CodeSignatureInspector {
             throw UpdateError.invalidSignature
         }
         guard codeValidityCheck(appURL, requirement) else { throw UpdateError.invalidSignature }
-        guard gatekeeperCheck(appURL) else { throw UpdateError.notNotarized }
+        guard notarizationCheck(appURL) else { throw UpdateError.notNotarized }
     }
 
     static func isRealDirectory(_ url: URL) -> Bool {
@@ -594,12 +616,23 @@ enum UpdateInstaller {
         }
     }
 
+    enum ProcessWaitResult: Equatable, Sendable {
+        case exited
+        case timedOut
+        case failed
+    }
+
+    struct ReplaceFailure: Error, Equatable {
+        let message: String
+        let oldAppAvailable: Bool
+    }
+
     @discardableResult
     static func handleHelperInvocationIfNeeded(arguments: [String] = CommandLine.arguments) -> Int32? {
         guard arguments.count >= 2, arguments[1] == helperFlag else { return nil }
         guard arguments.count == 8,
             let parentPID = pid_t(arguments[2]), parentPID > 1,
-            let expectedVersion = AppVersion(arguments[7], allowPrefixV: false)
+            let expectedVersion = AppVersion(arguments[7], requirePrefixV: false)
         else { return 2 }
         let stagedApp = URL(fileURLWithPath: arguments[3], isDirectory: true)
         let targetApp = URL(fileURLWithPath: arguments[4], isDirectory: true)
@@ -614,55 +647,88 @@ enum UpdateInstaller {
             errorFile.deletingLastPathComponent().lastPathComponent == "Updates"
         else { return 2 }
 
-        waitForProcessExit(pid: parentPID, timeout: 30)
+        switch waitForProcessExit(pid: parentPID, timeout: 30) {
+        case .exited:
+            break
+        case .timedOut:
+            recordFailure("Nagi の終了を確認できなかったため、アップデートを中止しました。", to: errorFile)
+            return 1
+        case .failed:
+            recordFailure("Nagi の終了を監視できなかったため、アップデートを中止しました。", to: errorFile)
+            if isProcessGone(parentPID), CodeSignatureInspector.isRealDirectory(targetApp) {
+                _ = relaunchApplication(at: targetApp)
+            }
+            return 1
+        }
         // Chromium 補助プロセスやファイル記述子の解放を少し待つ。
         Thread.sleep(forTimeInterval: 0.25)
+        try? FileManager.default.removeItem(at: errorFile)
 
         do {
-            try replaceBundle(
+            try replaceBundleAndRelaunch(
                 stagedApp: stagedApp,
                 targetApp: targetApp,
                 stagingRoot: stagingRoot,
                 expectedVersion: expectedVersion)
-            try? FileManager.default.removeItem(at: errorFile)
-            relaunchApplication(at: targetApp)
             return 0
+        } catch let failure as ReplaceFailure {
+            recordFailure(failure.message, to: errorFile)
+            if failure.oldAppAvailable, CodeSignatureInspector.isRealDirectory(targetApp) {
+                _ = relaunchApplication(at: targetApp)
+            }
+            return 1
         } catch {
             let reason =
                 (error as? LocalizedError)?.errorDescription
                 ?? "アップデートを適用できませんでした。"
             recordFailure(reason, to: errorFile)
             if CodeSignatureInspector.isRealDirectory(targetApp) {
-                relaunchApplication(at: targetApp)
+                _ = relaunchApplication(at: targetApp)
             }
             return 1
         }
     }
 
-    static func replaceBundle(
+    static func defaultSupportsSwapRenaming(at url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.volumeSupportsSwapRenamingKey]).volumeSupportsSwapRenaming) == true
+    }
+
+    static func defaultSwapBundles(_ first: URL, _ second: URL) -> Bool {
+        renamex_np(first.path, second.path, UInt32(RENAME_SWAP)) == 0
+    }
+
+    static func replaceBundleAndRelaunch(
         stagedApp: URL,
         targetApp: URL,
         stagingRoot: URL,
         expectedVersion: AppVersion,
+        supportsSwapRenaming: (URL) -> Bool = defaultSupportsSwapRenaming,
         copyBundle: (URL, URL) throws -> Void = defaultCopyBundle,
-        verifyIncoming: (URL, URL, AppVersion) throws -> Void = defaultVerifyIncoming
+        verifyIncoming: (URL, URL, AppVersion) throws -> Void = defaultVerifyIncoming,
+        swapBundles: (URL, URL) -> Bool = defaultSwapBundles,
+        relaunch: (URL) -> Bool = { relaunchApplication(at: $0) }
     ) throws {
         let fm = FileManager.default
         guard CodeSignatureInspector.isRealDirectory(stagedApp),
-            CodeSignatureInspector.isRealDirectory(targetApp)
+            CodeSignatureInspector.isRealDirectory(targetApp),
+            stagedApp.standardizedFileURL.path != targetApp.standardizedFileURL.path
         else {
-            throw UpdateError.installFailed("置き換え対象のアプリが見つかりません。")
+            throw ReplaceFailure(message: "置き換え対象のアプリが見つかりません。", oldAppAvailable: false)
         }
         let parentDir = targetApp.deletingLastPathComponent()
         guard CodeSignatureInspector.isRealDirectory(parentDir),
             fm.isWritableFile(atPath: parentDir.path),
             fm.isWritableFile(atPath: targetApp.path)
         else {
-            throw UpdateError.installFailed("アプリの保存先を書き換える権限がありません。")
+            throw ReplaceFailure(message: "アプリの保存先を書き換える権限がありません。", oldAppAvailable: true)
+        }
+        guard supportsSwapRenaming(targetApp) else {
+            throw ReplaceFailure(
+                message: "現在の保存先のボリュームは安全な自動置き換えに対応していません。GitHub Releases から手動で更新してください。",
+                oldAppAvailable: true)
         }
         let token = UUID().uuidString
         let incoming = parentDir.appendingPathComponent(".Nagi.update-\(token).app", isDirectory: true)
-        let backup = parentDir.appendingPathComponent(".Nagi.backup-\(token).app", isDirectory: true)
         do {
             try copyBundle(stagedApp, incoming)
             try verifyIncoming(incoming, targetApp, expectedVersion)
@@ -671,16 +737,24 @@ enum UpdateInstaller {
             try? fm.removeItem(at: incoming)
             throw error
         }
-        guard rename(targetApp.path, backup.path) == 0 else {
+        // 正規のアプリパスを空けずに 1 回の原子交換で新版と旧版を入れ替える。
+        guard swapBundles(incoming, targetApp) else {
             try? fm.removeItem(at: incoming)
-            throw UpdateError.installFailed("現在のアプリを退避できませんでした。")
+            throw ReplaceFailure(message: "新しいアプリと現在のアプリを置き換えられませんでした。", oldAppAvailable: true)
         }
-        if rename(incoming.path, targetApp.path) != 0 {
-            _ = rename(backup.path, targetApp.path)
-            try? fm.removeItem(at: incoming)
-            throw UpdateError.installFailed("新しいアプリを配置できなかったため、元の状態に戻しました。")
+        // 交換後、incoming が旧版になる。新版の起動依頼が成功してから旧版を削除する。
+        guard relaunch(targetApp) else {
+            if swapBundles(incoming, targetApp) {
+                try? fm.removeItem(at: incoming)
+                throw ReplaceFailure(
+                    message: "新しい Nagi を起動できなかったため、元のバージョンに戻しました。",
+                    oldAppAvailable: true)
+            }
+            throw ReplaceFailure(
+                message: "新しい Nagi を起動できず、元のバージョンへの自動復元にも失敗しました。",
+                oldAppAvailable: false)
         }
-        try? fm.removeItem(at: backup)
+        try? fm.removeItem(at: incoming)
         if stagingRoot.lastPathComponent.hasPrefix("staging-"),
             stagingRoot.deletingLastPathComponent().lastPathComponent == "Updates",
             CodeSignatureInspector.isRealDirectory(stagingRoot)
@@ -713,16 +787,14 @@ enum UpdateInstaller {
             currentVersion: targetInfo.version)
     }
 
-    static func waitForProcessExit(pid: pid_t, timeout: TimeInterval) {
+    static func isProcessGone(_ pid: pid_t) -> Bool {
+        kill(pid, 0) != 0 && errno == ESRCH
+    }
+
+    static func waitForProcessExit(pid: pid_t, timeout: TimeInterval) -> ProcessWaitResult {
+        guard pid > 1 else { return .failed }
         let kq = kqueue()
-        guard kq >= 0 else {
-            let deadline = Date().addingTimeInterval(timeout)
-            while Date() < deadline {
-                if kill(pid, 0) != 0 && errno == ESRCH { return }
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            return
-        }
+        guard kq >= 0 else { return .failed }
         defer { close(kq) }
         var change = kevent(
             ident: UInt(pid),
@@ -731,21 +803,47 @@ enum UpdateInstaller {
             fflags: UInt32(NOTE_EXIT),
             data: 0,
             udata: nil)
-        var event = kevent()
-        let seconds = Int(timeout)
-        let nanos = Int((timeout - Double(seconds)) * 1_000_000_000)
-        var spec = timespec(tv_sec: seconds, tv_nsec: nanos)
-        _ = kevent(kq, &change, 1, &event, 1, &spec)
+        while true {
+            let registered = kevent(kq, &change, 1, nil, 0, nil)
+            if registered == 0 { break }
+            if errno == EINTR { continue }
+            if errno == ESRCH { return .exited }
+            return .failed
+        }
+        let deadline = Date().addingTimeInterval(max(0, timeout))
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                return isProcessGone(pid) ? .exited : .timedOut
+            }
+            let seconds = Int(remaining)
+            let nanos = Int((remaining - Double(seconds)) * 1_000_000_000)
+            var spec = timespec(tv_sec: seconds, tv_nsec: max(0, min(nanos, 999_999_999)))
+            var event = kevent()
+            let count = kevent(kq, nil, 0, &event, 1, &spec)
+            if count < 0 {
+                if errno == EINTR { continue }
+                return .failed
+            }
+            if count == 0 {
+                return isProcessGone(pid) ? .exited : .timedOut
+            }
+            if (event.flags & UInt16(EV_ERROR)) != 0 {
+                return event.data == Int(ESRCH) ? .exited : .failed
+            }
+            if event.filter == Int16(EVFILT_PROC), (event.fflags & UInt32(NOTE_EXIT)) != 0 {
+                return .exited
+            }
+        }
     }
 
-    private static func relaunchApplication(at appURL: URL) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = [appURL.path]
-        process.currentDirectoryURL = URL(fileURLWithPath: "/")
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try? process.run()
+    @discardableResult
+    static func relaunchApplication(at appURL: URL, newInstance: Bool = false) -> Bool {
+        let arguments = newInstance ? ["-n", appURL.path] : [appURL.path]
+        let result = ProcessRunner.run(
+            executable: "/usr/bin/open",
+            arguments: arguments,
+            timeout: 30)
+        return result.exitCode == 0
     }
 }

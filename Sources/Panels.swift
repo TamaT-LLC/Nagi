@@ -264,6 +264,15 @@ private struct AppUpdateRow: View {
                 }
                 Spacer(minLength: 0)
             }
+            if let previousError = updater.previousInstallError {
+                HStack(alignment: .top, spacing: 8) {
+                    Text("前回のアップデート失敗：\(previousError)")
+                        .font(.callout).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    IconButton("xmark", "エラー表示を閉じる", size: 20) { updater.dismissPreviousInstallError() }
+                }
+            }
             switch updater.phase {
             case .downloading(_, let received, let total):
                 VStack(alignment: .leading, spacing: 6) {

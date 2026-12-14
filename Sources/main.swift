@@ -368,9 +368,19 @@ MainActor.assumeIsolated {
         _ = store.retryRemovals()
         if let prepared = controller.pendingUpdate {
             if !UpdateInstaller.launchHelper(prepared: prepared, storeDirectory: store.directory) {
+                let message = "アップデート用のプロセスを起動できませんでした。"
                 UpdateInstaller.recordFailure(
-                    "アップデート用のプロセスを起動できませんでした。",
+                    message,
                     to: UpdateInstaller.lastFailureURL(in: store.directory))
+                if !UpdateInstaller.relaunchApplication(at: Bundle.main.bundleURL, newInstance: true) {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "アップデートを適用できませんでした"
+                    alert.informativeText =
+                        message + "\nNagi を自動で再起動できなかったため、手動で Nagi を開き直してください。"
+                    alert.addButton(withTitle: "閉じる")
+                    alert.runModal()
+                }
             }
         }
     }

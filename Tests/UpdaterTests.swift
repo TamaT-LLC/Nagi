@@ -84,19 +84,22 @@ private func makeSampleReleaseJSON(
 @MainActor
 func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     // 1. AppVersion の解析と比較
-    let v010 = AppVersion("0.1.0", allowPrefixV: false)
-    let v020 = AppVersion("v0.2.0")
+    let v010 = AppVersion("0.1.0", requirePrefixV: false)
+    let v020 = AppVersion("v0.2.0", requirePrefixV: true)
     let v0100 = AppVersion("0.10.0")
-    let v100 = AppVersion("v1.0.0")
+    let v100 = AppVersion("v1.0.0", requirePrefixV: true)
     check(v010?.raw == "0.1.0", "標準バージョンを解析")
     check(v020?.raw == "0.2.0", "先頭 v 付きタグを解析")
-    check(AppVersion("v0.1.0", allowPrefixV: false) == nil, "plist 形式では先頭 v を拒否")
+    check(AppVersion("v0.1.0", requirePrefixV: false) == nil, "plist 形式では先頭 v を拒否")
+    check(AppVersion("0.2.0", requirePrefixV: true) == nil, "タグ形式では先頭 v を必須にする")
+    check(AppVersion("V0.2.0", requirePrefixV: true) == nil, "大文字 V のタグを拒否")
     check(v010! < v020! && v020! < v0100! && v0100! < v100!, "バージョンの数値比較")
     for invalid in [
         "", "0.1", "0.1.0.0", "01.0.0", "0.01.0", "0.1.0-beta.1", "vv0.1.0",
         " 0.1.0", "0.1.0\n", "123456789.0.0",
     ] {
         check(AppVersion(invalid) == nil, "不正バージョンを拒否: \(invalid)")
+        check(AppVersion(invalid, requirePrefixV: true) == nil, "不正タグを拒否: \(invalid)")
     }
 
     // 2. MinimumOSVersion の比較
@@ -171,6 +174,8 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check((try? AppRelease.parse(data: makeSampleReleaseJSON(draft: true))) == nil, "ドラフトを拒否")
     check((try? AppRelease.parse(data: makeSampleReleaseJSON(prerelease: true))) == nil, "プレリリースを拒否")
     check((try? AppRelease.parse(data: makeSampleReleaseJSON(tag: "v0.2.0-rc.1"))) == nil, "RC タグを拒否")
+    check((try? AppRelease.parse(data: makeSampleReleaseJSON(tag: "0.2.0"))) == nil, "先頭 v のないリリースタグを拒否")
+    check((try? AppRelease.parse(data: makeSampleReleaseJSON(tag: "V0.2.0"))) == nil, "大文字 V のリリースタグを拒否")
     check(
         (try? AppRelease.parse(
             data: makeSampleReleaseJSON(htmlURL: "https://github.com/other/Nagi/releases/tag/v0.2.0"))) == nil,
@@ -219,6 +224,16 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check(
         CodeSignatureInspector.developerIDRequirement(bundleID: "bad\"id", teamID: "294R8V79PS") == nil,
         "引用符を含む不正 Bundle ID を拒否")
+    check(
+        CodeSignatureInspector.parseSyspolicyDistributionOutput(Data(#"{"output": []}"#.utf8)),
+        "空の syspolicy_check 出力を公証合格として受理")
+    check(
+        !CodeSignatureInspector.parseSyspolicyDistributionOutput(
+            Data(#"{"output": [{"SyspolicyCheckShortError": "Notary Ticket Missing"}]}"#.utf8)),
+        "Notary Ticket Missing を含む syspolicy_check 出力を拒否")
+    check(
+        !CodeSignatureInspector.parseSyspolicyDistributionOutput(Data("{}".utf8)),
+        "output キーのない syspolicy_check 出力を拒否")
 
     let fm = FileManager.default
     let work = fm.temporaryDirectory.appendingPathComponent(
@@ -240,7 +255,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             capturedRequirement = req
             return true
         },
-        gatekeeperCheck: { _ in true })
+        notarizationCheck: { _ in true })
     check(capturedRequirement.contains("294R8V79PS"), "同一 Team ID の要件でコード署名を検証")
 
     do {
@@ -251,7 +266,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             currentVersion: v020!,
             osVersion: macOS14,
             codeValidityCheck: { _, _ in true },
-            gatekeeperCheck: { _ in true })
+            notarizationCheck: { _ in true })
         check(false, "同一バージョンへの更新は拒否")
     } catch let error as UpdateError {
         check(error == .versionMismatch, "ダウングレードおよび同一バージョンを拒否")
@@ -264,7 +279,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             currentVersion: v010!,
             osVersion: macOS14,
             codeValidityCheck: { _, _ in false },
-            gatekeeperCheck: { _ in true })
+            notarizationCheck: { _ in true })
         check(false, "署名不一致は失敗")
     } catch let error as UpdateError {
         check(error == .invalidSignature, "コード署名不一致を拒否")
@@ -277,10 +292,10 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             currentVersion: v010!,
             osVersion: macOS14,
             codeValidityCheck: { _, _ in true },
-            gatekeeperCheck: { _ in false })
+            notarizationCheck: { _ in false })
         check(false, "未公証アプリは失敗")
     } catch let error as UpdateError {
-        check(error == .notNotarized, "Gatekeeper / 公証失敗を拒否")
+        check(error == .notNotarized, "Apple 公証失敗を拒否")
     }
 
     let newerOSApp = work.appendingPathComponent("NewerOS.app", isDirectory: true)
@@ -293,7 +308,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             currentVersion: v010!,
             osVersion: macOS14,
             codeValidityCheck: { _, _ in true },
-            gatekeeperCheck: { _ in true })
+            notarizationCheck: { _ in true })
         check(false, "非対応 macOS 向けアプリは失敗")
     } catch let error as UpdateError {
         check(error == .unsupportedOS("16.0"), "LSMinimumSystemVersion 未達を拒否")
@@ -309,7 +324,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             currentVersion: v010!,
             osVersion: macOS14,
             codeValidityCheck: { _, _ in true },
-            gatekeeperCheck: { _ in true })
+            notarizationCheck: { _ in true })
         check(false, "Intel 専用アプリは失敗")
     } catch let error as UpdateError {
         check(error == .unsupportedArchitecture, "arm64 非対応バイナリを拒否")
@@ -333,27 +348,59 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check(
         InstallEligibility.evaluate(
             bundleURL: candidateApp, bundleIdentifier: "local.nagi.desktop",
-            hasValidTeamID: { true }, isReadOnlyVolume: { _ in true }, isWritable: { _ in true })
-            == .readOnlyVolume,
+            hasValidTeamID: { true }, isReadOnlyVolume: { _ in true }, supportsSwapRenaming: { _ in true },
+            isWritable: { _ in true }) == .readOnlyVolume,
         "読み取り専用ボリュームを検出")
     check(
         InstallEligibility.evaluate(
             bundleURL: candidateApp, bundleIdentifier: "local.nagi.desktop",
-            hasValidTeamID: { true }, isReadOnlyVolume: { _ in false }, isWritable: { _ in false })
-            == .notWritable,
+            hasValidTeamID: { true }, isReadOnlyVolume: { _ in false }, supportsSwapRenaming: { _ in false },
+            isWritable: { _ in true }) == .unsupportedVolume,
+        "原子交換非対応ボリュームを検出")
+    check(
+        InstallEligibility.evaluate(
+            bundleURL: candidateApp, bundleIdentifier: "local.nagi.desktop",
+            hasValidTeamID: { true }, isReadOnlyVolume: { _ in false }, supportsSwapRenaming: { _ in true },
+            isWritable: { _ in false }) == .notWritable,
         "書き込み権限不足を検出")
     check(
         InstallEligibility.evaluate(
             bundleURL: candidateApp, bundleIdentifier: "local.nagi.desktop",
-            hasValidTeamID: { false }, isReadOnlyVolume: { _ in false }, isWritable: { _ in true }) == .unsigned,
+            hasValidTeamID: { false }, isReadOnlyVolume: { _ in false }, supportsSwapRenaming: { _ in true },
+            isWritable: { _ in true }) == .unsigned,
         "Team ID なしの署名を検出")
     check(
         InstallEligibility.evaluate(
             bundleURL: candidateApp, bundleIdentifier: "local.nagi.desktop",
-            hasValidTeamID: { true }, isReadOnlyVolume: { _ in false }, isWritable: { _ in true }) == .eligible,
+            hasValidTeamID: { true }, isReadOnlyVolume: { _ in false }, supportsSwapRenaming: { _ in true },
+            isWritable: { _ in true }) == .eligible,
         "条件を満たす配布版は自動適用可能")
 
-    // 8. UpdateInstaller: 掃除、失敗記録、アトミック置換・ロールバック、ヘルパー引数検証
+    // 8. UpdateInstaller: 掃除、失敗記録、プロセス終了監視、原子交換・ロールバック、ヘルパー引数検証
+    check(UpdateInstaller.waitForProcessExit(pid: 0, timeout: 0.05) == .failed, "不正な PID の監視は失敗を返す")
+    let shortProc = Process()
+    shortProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    shortProc.arguments = ["0.05"]
+    try shortProc.run()
+    let shortPID = shortProc.processIdentifier
+    check(UpdateInstaller.waitForProcessExit(pid: shortPID, timeout: 5) == .exited, "終了した親プロセスを検出")
+    shortProc.waitUntilExit()
+    check(UpdateInstaller.waitForProcessExit(pid: shortPID, timeout: 0.05) == .exited, "終了済み PID は即 exited")
+
+    let longProc = Process()
+    longProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    longProc.arguments = ["10"]
+    try longProc.run()
+    defer {
+        if longProc.isRunning { longProc.terminate() }
+        longProc.waitUntilExit()
+    }
+    check(
+        UpdateInstaller.waitForProcessExit(pid: longProc.processIdentifier, timeout: 0.05) == .timedOut,
+        "期限内に終了しない親プロセスでタイムアウトを返す")
+    longProc.terminate()
+    longProc.waitUntilExit()
+
     let storeDir = work.appendingPathComponent("Store", isDirectory: true)
     try fm.createDirectory(at: storeDir, withIntermediateDirectories: true)
     let staleStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
@@ -373,15 +420,32 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     let stagedNewApp = keepStaging.appendingPathComponent("Nagi.app", isDirectory: true)
     try makeMockApp(at: stagedNewApp, version: "0.2.0", marker: "new-version")
 
+    // 交換非対応ボリュームでは現行版を触らずに拒否
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            supportsSwapRenaming: { _ in false },
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            relaunch: { _ in true })
+        check(false, "交換非対応ボリュームでは置換を中止")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(error.oldAppAvailable, "交換非対応ボリュームでは旧版が利用可能のまま中止")
+    }
+
     // 検証失敗時は元のアプリを保持し、残骸を残さない
     do {
-        try UpdateInstaller.replaceBundle(
+        try UpdateInstaller.replaceBundleAndRelaunch(
             stagedApp: stagedNewApp,
             targetApp: targetApp,
             stagingRoot: keepStaging,
             expectedVersion: v020!,
             copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
-            verifyIncoming: { _, _, _ in throw UpdateError.invalidSignature })
+            verifyIncoming: { _, _, _ in throw UpdateError.invalidSignature },
+            relaunch: { _ in true })
         check(false, "置換直前の再検証失敗で中止")
     } catch let error as UpdateError {
         check(error == .invalidSignature, "TOCTOU 対策の再検証エラーを返す")
@@ -390,17 +454,80 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     let leftovers = try fm.contentsOfDirectory(atPath: installDir.path).filter { $0.hasPrefix(".Nagi.") }
     check(stillOld == "old-version" && leftovers.isEmpty, "失敗時は旧アプリ無傷で一時ファイルも残さない")
 
-    // 正常置換
-    try UpdateInstaller.replaceBundle(
+    // 新版の起動失敗時は RENAME_SWAP で旧版へ復元し、壊れた新版を削除する
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            relaunch: { _ in false })
+        check(false, "新版起動失敗時はロールバックして失敗を返す")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(error.oldAppAvailable, "起動失敗後のロールバック成功で旧版を復元")
+    }
+    let restoredMarker = try String(
+        contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    let leftoversAfterRollback = try fm.contentsOfDirectory(atPath: installDir.path).filter {
+        $0.hasPrefix(".Nagi.")
+    }
+    check(
+        restoredMarker == "old-version" && leftoversAfterRollback.isEmpty,
+        "起動失敗後に旧版へ復元し壊れた新版を削除")
+
+    // 新版の起動失敗かつ復元 swap も失敗した場合は旧版バックアップを消さずに保持する
+    let swapAttempts = LockedState(0)
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            swapBundles: { first, second in
+                let count = swapAttempts.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if count == 1 { return UpdateInstaller.defaultSwapBundles(first, second) }
+                return false
+            },
+            relaunch: { _ in false })
+        check(false, "ロールバック失敗時はエラーを返す")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(!error.oldAppAvailable, "ロールバック失敗時は oldAppAvailable = false")
+    }
+    let preservedBackups = try fm.contentsOfDirectory(atPath: installDir.path).filter {
+        $0.hasPrefix(".Nagi.update-")
+    }
+    check(preservedBackups.count == 1, "ロールバック失敗時は旧版バックアップを消さずに残す")
+    // 次テストのために状態を旧版へ戻して掃除
+    let backupURL = installDir.appendingPathComponent(preservedBackups[0], isDirectory: true)
+    check(UpdateInstaller.defaultSwapBundles(backupURL, targetApp), "テスト環境を旧版へ戻す")
+    try fm.removeItem(at: backupURL)
+
+    // 正常置換: 起動確認までは旧版バックアップが保持され、成功後に削除される
+    var backupExistedDuringRelaunch = false
+    try UpdateInstaller.replaceBundleAndRelaunch(
         stagedApp: stagedNewApp,
         targetApp: targetApp,
         stagingRoot: keepStaging,
         expectedVersion: v020!,
         copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
-        verifyIncoming: { _, _, _ in })
+        verifyIncoming: { _, _, _ in },
+        relaunch: { launchedURL in
+            let during = (try? fm.contentsOfDirectory(atPath: installDir.path)) ?? []
+            backupExistedDuringRelaunch =
+                launchedURL == targetApp && during.contains(where: { $0.hasPrefix(".Nagi.update-") })
+            return true
+        })
     let nowNew = try String(contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
     let afterLeftovers = try fm.contentsOfDirectory(atPath: installDir.path).filter { $0.hasPrefix(".Nagi.") }
-    check(nowNew == "new-version" && afterLeftovers.isEmpty, "アトミックに新アプリへ置換してバックアップを削除")
+    check(backupExistedDuringRelaunch, "新版の起動確認が完了するまで旧版を保持")
+    check(nowNew == "new-version" && afterLeftovers.isEmpty, "RENAME_SWAP で置換し起動成功後に旧版を削除")
     check(!fm.fileExists(atPath: keepStaging.path), "置換成功後にステージングを削除")
 
     // ヘルパー引数検証
@@ -414,7 +541,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             == 2,
         "不正なパスのヘルパー引数を拒否")
 
-    // 9. AppUpdater 状態マシン（非同期・DI）
+    // 9. AppUpdater 状態マシン（非同期・DI・決定論的同期）
     let suiteName = "local.nagi.updater.test.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suiteName)!
     defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -425,12 +552,40 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         var fetchResult: Result<AppRelease, Error>
         var prepareCount = 0
         var prepareShouldFail = false
-        var prepareDelayNanos: UInt64 = 10_000_000
+        var blockPrepareUntilReleased = false
+        var startedContinuation: CheckedContinuation<Void, Never>?
+        var releaseContinuation: CheckedContinuation<Void, Error>?
+        var didStartPrepare = false
+        var didReleasePrepare = false
+        var didCancelPrepare = false
     }
     let mock = LockedState(MockControl(fetchResult: .success(parsed)))
+    func awaitPrepareStarted() async {
+        await withCheckedContinuation { continuation in
+            let alreadyStarted = mock.withLock { state -> Bool in
+                if state.didStartPrepare {
+                    state.didStartPrepare = false
+                    return true
+                }
+                state.startedContinuation = continuation
+                return false
+            }
+            if alreadyStarted { continuation.resume() }
+        }
+    }
+    func releaseBlockedPrepare() {
+        let cont = mock.withLock { state -> CheckedContinuation<Void, Error>? in
+            state.didReleasePrepare = true
+            let c = state.releaseContinuation
+            state.releaseContinuation = nil
+            return c
+        }
+        cont?.resume()
+    }
+
     var autoNotified = [AppVersion]()
+    var manualReadyNotified = [AppVersion]()
     var restartRequests = 0
-    var previousErrors = [String]()
 
     let updaterStore = work.appendingPathComponent("UpdaterStore", isDirectory: true)
     try fm.createDirectory(at: updaterStore, withIntermediateDirectories: true)
@@ -450,12 +605,48 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             }.get()
         },
         prepareUpdate: { release, stagingRoot, onProgress, onVerifying in
-            let (delay, shouldFail) = mock.withLock { state -> (UInt64, Bool) in
+            let (block, shouldFail, startedCont) = mock.withLock {
+                state -> (Bool, Bool, CheckedContinuation<Void, Never>?) in
                 state.prepareCount += 1
-                return (state.prepareDelayNanos, state.prepareShouldFail)
+                let cont = state.startedContinuation
+                state.startedContinuation = nil
+                if cont == nil { state.didStartPrepare = true }
+                return (state.blockPrepareUntilReleased, state.prepareShouldFail, cont)
             }
             onProgress(50, release.dmgSize)
-            try await Task.sleep(nanoseconds: delay)
+            startedCont?.resume()
+            if block {
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                        enum Action { case wait, release, cancel }
+                        let action = mock.withLock { state -> Action in
+                            if state.didCancelPrepare {
+                                state.didCancelPrepare = false
+                                return .cancel
+                            }
+                            if state.didReleasePrepare {
+                                state.didReleasePrepare = false
+                                return .release
+                            }
+                            state.releaseContinuation = cont
+                            return .wait
+                        }
+                        switch action {
+                        case .wait: break
+                        case .release: cont.resume()
+                        case .cancel: cont.resume(throwing: CancellationError())
+                        }
+                    }
+                } onCancel: {
+                    let cont = mock.withLock { state -> CheckedContinuation<Void, Error>? in
+                        state.didCancelPrepare = true
+                        let c = state.releaseContinuation
+                        state.releaseContinuation = nil
+                        return c
+                    }
+                    cont?.resume(throwing: CancellationError())
+                }
+            }
             try Task.checkCancellation()
             onVerifying()
             if shouldFail { throw UpdateError.checksumMismatch }
@@ -464,11 +655,13 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             return PreparedUpdate(release: release, stagedApp: app, stagingRoot: stagingRoot)
         })
     updater.onAutomaticUpdateAvailable = { autoNotified.append($0.version) }
-    updater.onPreviousInstallError = { previousErrors.append($0) }
+    updater.onUpdateReadyForManualRestart = { manualReadyNotified.append($0.version) }
     updater.onReadyToRestart = { restartRequests += 1 }
 
     updater.begin()
-    check(previousErrors == ["前回の置換に失敗しました。"], "起動時に前回の適用失敗を通知")
+    check(updater.previousInstallError == "前回の置換に失敗しました。", "前回の更新失敗を通常トーストとは別に保持")
+    updater.dismissPreviousInstallError()
+    check(updater.previousInstallError == nil, "明示的に閉じるまで保持し、閉じたら消去")
     for _ in 0..<50 where updater.phase == .checking { try await Task.sleep(nanoseconds: 10_000_000) }
     check(updater.phase == .available(parsed) && updater.hasUpdate, "自動確認で新バージョンを検出")
     check(autoNotified == [v020!], "自動確認で更新通知コールバックを発火")
@@ -485,17 +678,43 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     for _ in 0..<50 where updater.phase == .checking { try await Task.sleep(nanoseconds: 10_000_000) }
     check(mock.withLock { $0.fetchCount } == 2 && autoNotified == [v020!], "同バージョンの自動通知は重複させない")
 
-    // ダウンロード中のキャンセルで一時領域を削除して available に復帰
-    mock.withLock { $0.prepareDelayNanos = 500_000_000 }
+    // ダウンロード中のキャンセル（固定スリープなしの決定論的同期）
+    mock.withLock { state in
+        state.blockPrepareUntilReleased = true
+        state.didStartPrepare = false
+        state.didReleasePrepare = false
+        state.didCancelPrepare = false
+    }
     updater.startUpdate()
-    try await Task.sleep(nanoseconds: 20_000_000)
+    await awaitPrepareStarted()
     updater.cancelDownload()
     check(updater.phase == .available(parsed), "ダウンロードキャンセル後に available へ戻る")
     let afterCancel =
         (try? fm.contentsOfDirectory(atPath: UpdateInstaller.updatesDirectory(in: updaterStore).path))
         ?? []
     check(!afterCancel.contains(where: { $0.hasPrefix("staging-") }), "キャンセル時に一時フォルダを削除")
-    mock.withLock { $0.prepareDelayNanos = 10_000_000 }
+
+    // ダウンロード中に About を閉じた場合は、完了しても自動再起動せず readyToInstall で待つ
+    mock.withLock { state in
+        state.blockPrepareUntilReleased = true
+        state.didStartPrepare = false
+        state.didReleasePrepare = false
+        state.didCancelPrepare = false
+    }
+    updater.startUpdate()
+    await awaitPrepareStarted()
+    updater.deferAutomaticRestart()
+    releaseBlockedPrepare()
+    for _ in 0..<50 where updater.isBusy { try await Task.sleep(nanoseconds: 10_000_000) }
+    if case .readyToInstall(let prepared) = updater.phase {
+        check(
+            prepared.release == parsed && restartRequests == 0 && manualReadyNotified == [v020!],
+            "About を閉じた後は準備完了しても自動再起動せず手動操作を待つ")
+    } else {
+        check(false, "About を閉じた後の準備完了で readyToInstall へ遷移")
+    }
+    updater.discardPreparedUpdate()
+    mock.withLock { $0.blockPrepareUntilReleased = false }
 
     // 準備失敗時はステージングを削除して failed へ遷移
     mock.withLock { $0.prepareShouldFail = true }
@@ -515,7 +734,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     mock.withLock { $0.prepareShouldFail = false }
     updater.startUpdate()
     for _ in 0..<50 where updater.phase != .installing(parsed) { try await Task.sleep(nanoseconds: 10_000_000) }
-    check(restartRequests == 1 && updater.phase == .installing(parsed), "準備完了後に再起動を要求")
+    check(restartRequests == 1 && updater.phase == .installing(parsed), "About を開いたまま完了すれば自動で再起動を要求")
     updater.cancelPendingRestart()
     if case .readyToInstall(let prepared) = updater.phase {
         check(prepared.release == parsed && updater.consumePendingInstall() == nil, "キャンセル時は終了時適用を解除")

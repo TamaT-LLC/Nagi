@@ -119,7 +119,7 @@ struct AppRelease: Equatable, Sendable {
             throw UpdateError.invalidRelease
         }
         guard !payload.draft, !payload.prerelease,
-            let version = AppVersion(payload.tagName, allowPrefixV: true),
+            let version = AppVersion(payload.tagName, requirePrefixV: true),
             let pageURL = URL(string: payload.htmlUrl), isAllowedReleasePageURL(pageURL)
         else { throw UpdateError.invalidRelease }
 
@@ -509,6 +509,7 @@ final class AppUpdater: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var checkedAt: Date?
     @Published private(set) var eligibility: InstallEligibility
+    @Published private(set) var previousInstallError: String?
     @Published var automaticCheck: Bool {
         didSet {
             defaults.set(automaticCheck, forKey: Self.autoCheckKey)
@@ -517,7 +518,7 @@ final class AppUpdater: ObservableObject {
     }
 
     var onAutomaticUpdateAvailable: ((AppRelease) -> Void)?
-    var onPreviousInstallError: ((String) -> Void)?
+    var onUpdateReadyForManualRestart: ((AppRelease) -> Void)?
     var onReadyToRestart: (() -> Void)?
 
     private var lastAttempt = Date.distantPast
@@ -526,6 +527,7 @@ final class AppUpdater: ObservableObject {
     private var activeTask: Task<Void, Never>?
     private var activeStagingRoot: URL?
     private var preparedForInstall: PreparedUpdate?
+    private var autoRestartWhenReady = false
 
     init(
         storeDirectory: URL,
@@ -591,9 +593,22 @@ final class AppUpdater: ObservableObject {
     func begin() {
         UpdateInstaller.cleanupOldStaging(in: storeDirectory)
         if let failure = UpdateInstaller.consumeLastFailure(in: storeDirectory) {
-            onPreviousInstallError?(failure)
+            previousInstallError = failure
         }
         check()
+    }
+
+    func dismissPreviousInstallError() {
+        previousInstallError = nil
+    }
+
+    func deferAutomaticRestart() {
+        switch phase {
+        case .downloading, .verifying:
+            autoRestartWhenReady = false
+        default:
+            break
+        }
     }
 
     func refreshEligibility() {
@@ -614,6 +629,7 @@ final class AppUpdater: ObservableObject {
                     && time.timeIntervalSince(lastAttempt) > 3600)
         else { return }
         refreshEligibility()
+        if manual { previousInstallError = nil }
         let previousPhase = phase
         let knownRelease = availableRelease
         let token = UUID()
@@ -656,11 +672,13 @@ final class AppUpdater: ObservableObject {
 
     func startUpdate() {
         refreshEligibility()
+        previousInstallError = nil
         if case .readyToInstall(let prepared) = phase {
             guard eligibility.isEligible else {
                 phase = .failed(eligibility.reason ?? "自動アップデートできません。", prepared.release)
                 return
             }
+            autoRestartWhenReady = false
             preparedForInstall = prepared
             phase = .installing(prepared.release)
             onReadyToRestart?()
@@ -682,6 +700,7 @@ final class AppUpdater: ObservableObject {
         let token = UUID()
         operationID = token
         activeStagingRoot = stagingRoot
+        autoRestartWhenReady = true
         phase = .downloading(release, received: 0, total: release.dmgSize)
         let preparer = prepareUpdate
         let reportProgress: @Sendable (Int64, Int64) -> Void = { [weak self] received, total in
@@ -712,22 +731,31 @@ final class AppUpdater: ObservableObject {
                 }
                 self.activeStagingRoot = nil
                 self.preparedForInstall = prepared
-                self.phase = .installing(release)
-                self.onReadyToRestart?()
+                if self.autoRestartWhenReady {
+                    self.autoRestartWhenReady = false
+                    self.phase = .installing(release)
+                    self.onReadyToRestart?()
+                } else {
+                    self.phase = .readyToInstall(prepared)
+                    self.onUpdateReadyForManualRestart?(release)
+                }
             } catch let error as UpdateError where error == .cancelled {
                 try? FileManager.default.removeItem(at: stagingRoot)
                 guard let self, self.operationID == token else { return }
                 self.activeStagingRoot = nil
+                self.autoRestartWhenReady = false
                 self.phase = .available(release)
             } catch is CancellationError {
                 try? FileManager.default.removeItem(at: stagingRoot)
                 guard let self, self.operationID == token else { return }
                 self.activeStagingRoot = nil
+                self.autoRestartWhenReady = false
                 self.phase = .available(release)
             } catch {
                 try? FileManager.default.removeItem(at: stagingRoot)
                 guard let self, self.operationID == token else { return }
                 self.activeStagingRoot = nil
+                self.autoRestartWhenReady = false
                 let message =
                     (error as? LocalizedError)?.errorDescription
                     ?? "アップデートを準備できませんでした。"
@@ -739,6 +767,7 @@ final class AppUpdater: ObservableObject {
     func cancelDownload() {
         guard case .downloading(let release, _, _) = phase else { return }
         operationID = UUID()
+        autoRestartWhenReady = false
         activeTask?.cancel()
         activeTask = nil
         if let root = activeStagingRoot {

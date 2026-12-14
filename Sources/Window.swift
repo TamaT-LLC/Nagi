@@ -225,6 +225,26 @@ struct FindBar<Model: PageNavigation>: View {
     func step(_ forward: Bool) { browser.page?.findText(browser.findText, forward: forward, next: true) }
 }
 
+private struct UpdateFailureBanner: View {
+    @ObservedObject var updater: AppUpdater
+    let openAbout: () -> Void
+
+    var body: some View {
+        if let message = updater.previousInstallError {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("前回のアップデートを適用できませんでした：\(message)")
+                    .font(.callout).lineLimit(2)
+                Spacer(minLength: 0)
+                Button("詳細") { openAbout() }.controlSize(.small)
+                IconButton("xmark", "通知を閉じる", size: 22) { updater.dismissPreviousInstallError() }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(.orange.opacity(0.2))
+        }
+    }
+}
+
 struct BrowserWindow: View {
     @ObservedObject var browser: Browser
     var body: some View {
@@ -236,6 +256,7 @@ struct BrowserWindow: View {
                         browser: browser, defaultBrowser: browser.defaultBrowser, updater: browser.updater)
                     if browser.showFind { FindBar(browser: browser) }
                 }
+                UpdateFailureBanner(updater: browser.updater) { browser.panel = .about }
                 if !browser.failure.isEmpty || !browser.message.isEmpty {
                     Text(browser.failure.isEmpty ? browser.message : browser.failure)
                         .font(.callout).frame(maxWidth: .infinity).padding(.vertical, 7)
