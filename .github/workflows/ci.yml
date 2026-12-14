@@ -24,7 +24,7 @@ jobs:
         run: |
           app=dist/Nagi.app
           codesign --verify --deep --strict --verbose=2 "$app"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/Nagi"
+          lipo "$app/Contents/MacOS/Nagi" -verify_arch arm64
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
           test "$(plutil -extract NagiCEFVersion raw "$app/Contents/Info.plist")" = "$(head -n 1 Engine.lock)"
           for notice in Nagi-LICENSE.txt LICENSE.txt CREDITS.html; do
