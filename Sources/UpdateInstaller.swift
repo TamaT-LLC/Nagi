@@ -1,0 +1,751 @@
+import CryptoKit
+import Darwin
+import Foundation
+import Security
+
+struct AppVersion: Equatable, Comparable, Sendable, CustomStringConvertible {
+    let major: Int
+    let minor: Int
+    let patch: Int
+
+    var raw: String { "\(major).\(minor).\(patch)" }
+    var description: String { raw }
+
+    init?(_ string: String, allowPrefixV: Bool = true) {
+        guard !string.isEmpty, string.utf8.count < 64, !string.contains(where: { $0.isWhitespace }) else {
+            return nil
+        }
+        let body: Substring
+        if allowPrefixV && string.hasPrefix("v") {
+            body = string.dropFirst()
+        } else {
+            body = string[...]
+        }
+        let parts = body.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var values = [Int]()
+        values.reserveCapacity(3)
+        for part in parts {
+            guard (1...8).contains(part.count),
+                part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                part.count == 1 || part.first != "0",
+                let number = Int(part)
+            else { return nil }
+            values.append(number)
+        }
+        major = values[0]
+        minor = values[1]
+        patch = values[2]
+    }
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)
+    }
+
+    static var current: AppVersion? {
+        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String).flatMap {
+            AppVersion($0, allowPrefixV: false)
+        }
+    }
+}
+
+enum MinimumOSVersion {
+    static func parse(_ string: String) -> OperatingSystemVersion? {
+        guard !string.isEmpty, string.utf8.count < 32, !string.contains(where: { $0.isWhitespace }) else {
+            return nil
+        }
+        let parts = string.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count) else { return nil }
+        var values = [Int]()
+        for part in parts {
+            guard (1...6).contains(part.count),
+                part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                part.count == 1 || part.first != "0",
+                let number = Int(part)
+            else { return nil }
+            values.append(number)
+        }
+        return OperatingSystemVersion(
+            majorVersion: values[0],
+            minorVersion: values.count > 1 ? values[1] : 0,
+            patchVersion: values.count > 2 ? values[2] : 0)
+    }
+
+    static func isSatisfied(
+        _ minimum: String,
+        by current: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> Bool {
+        guard let required = parse(minimum) else { return false }
+        let lhs = (current.majorVersion, current.minorVersion, current.patchVersion)
+        let rhs = (required.majorVersion, required.minorVersion, required.patchVersion)
+        return lhs >= rhs
+    }
+}
+
+enum UpdateError: LocalizedError, Equatable, Sendable {
+    case network
+    case invalidRelease
+    case missingChecksum
+    case checksumMismatch
+    case sizeMismatch
+    case invalidArchive
+    case invalidSignature
+    case notNotarized
+    case unsupportedOS(String)
+    case unsupportedArchitecture
+    case versionMismatch
+    case notEligible(String)
+    case cancelled
+    case installFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .network:
+            return "アップデートを確認またはダウンロードできません。通信状態をご確認ください。"
+        case .invalidRelease:
+            return "配布情報の形式が正しくないため、アップデートを中止しました。"
+        case .missingChecksum:
+            return "配布ファイルの検証情報が見つからないため、アップデートを中止しました。"
+        case .checksumMismatch:
+            return "ダウンロードしたファイルの照合に失敗しました。やり直してください。"
+        case .sizeMismatch:
+            return "ダウンロードしたファイルのサイズが一致しません。"
+        case .invalidArchive:
+            return "ディスクイメージを展開できませんでした。"
+        case .invalidSignature:
+            return "アプリの署名を確認できなかったため、アップデートを中止しました。"
+        case .notNotarized:
+            return "Apple の公証を確認できなかったため、アップデートを中止しました。"
+        case .unsupportedOS(let version):
+            return "このアップデートには macOS \(version) 以降が必要です。"
+        case .unsupportedArchitecture:
+            return "このアップデートは Apple Silicon に対応していません。"
+        case .versionMismatch:
+            return "配布ファイル内のバージョンが一致しないため、アップデートを中止しました。"
+        case .notEligible(let message):
+            return message
+        case .cancelled:
+            return "アップデートをキャンセルしました。"
+        case .installFailed(let message):
+            return message
+        }
+    }
+}
+
+enum InstallEligibility: Equatable, Sendable {
+    case eligible
+    case developmentBuild
+    case translocated
+    case readOnlyVolume
+    case symlinkBundle
+    case notWritable
+    case unsigned
+
+    var isEligible: Bool { self == .eligible }
+
+    var reason: String? {
+        switch self {
+        case .eligible:
+            return nil
+        case .developmentBuild:
+            return "開発ビルドは自動アップデートできません。GitHub Releases から配布版を取得するか、ソースからビルドしてください。"
+        case .translocated:
+            return "Nagi.app を「アプリケーション」フォルダへ移動してからアップデートしてください。"
+        case .readOnlyVolume:
+            return "読み取り専用の場所から起動しているため自動アップデートできません。「アプリケーション」フォルダへコピーしてからやり直してください。"
+        case .symlinkBundle:
+            return "シンボリックリンク経由で起動しているため自動アップデートできません。"
+        case .notWritable:
+            return "現在の保存先を書き換える権限がありません。GitHub Releases から DMG を取得して手動で置き換えてください。"
+        case .unsigned:
+            return "Developer ID 署名を確認できないため自動アップデートできません。GitHub Releases から配布版を取得してください。"
+        }
+    }
+
+    static func evaluate(
+        bundleURL: URL = Bundle.main.bundleURL,
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        hasValidTeamID: (() -> Bool)? = nil,
+        isReadOnlyVolume: ((URL) -> Bool)? = nil,
+        isWritable: ((String) -> Bool)? = nil
+    ) -> InstallEligibility {
+        guard let identifier = bundleIdentifier, !identifier.hasSuffix(".development") else {
+            return .developmentBuild
+        }
+        if bundleURL.path.contains("/AppTranslocation/") { return .translocated }
+        if isSymbolicLink(bundleURL) { return .symlinkBundle }
+        let readOnly =
+            isReadOnlyVolume?(bundleURL)
+            ?? ((try? bundleURL.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true)
+        if readOnly { return .readOnlyVolume }
+        let writableCheck = isWritable ?? { FileManager.default.isWritableFile(atPath: $0) }
+        let parent = bundleURL.deletingLastPathComponent()
+        if isSymbolicLink(parent) || !writableCheck(parent.path) || !writableCheck(bundleURL.path) {
+            return .notWritable
+        }
+        let signed = hasValidTeamID?() ?? (CodeSignatureInspector.signingIdentity(at: bundleURL) != nil)
+        if !signed { return .unsigned }
+        return .eligible
+    }
+
+    static func isSymbolicLink(_ url: URL) -> Bool {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
+        return attributes[.type] as? FileAttributeType == .typeSymbolicLink
+    }
+}
+
+enum MachOInspector {
+    private static let magic64: UInt32 = 0xFEED_FACF
+    private static let fatMagic: UInt32 = 0xCAFE_BABE
+    private static let fatMagic64: UInt32 = 0xCAFE_BABF
+    private static let cpuTypeArm64: UInt32 = 0x0100_000C
+
+    static func supportsArm64(at executableURL: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: executableURL) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4096), header.count >= 8 else { return false }
+        return supportsArm64(header: header)
+    }
+
+    static func supportsArm64(header data: Data) -> Bool {
+        guard data.count >= 8 else { return false }
+        let magicLE = readUInt32LE(data, at: 0)
+        if magicLE == magic64 {
+            return readUInt32LE(data, at: 4) == cpuTypeArm64
+        }
+        let magicBE = readUInt32BE(data, at: 0)
+        if magicBE == fatMagic {
+            let count = Int(readUInt32BE(data, at: 4))
+            guard (1...32).contains(count), data.count >= 8 + count * 20 else { return false }
+            for i in 0..<count {
+                if readUInt32BE(data, at: 8 + i * 20) == cpuTypeArm64 { return true }
+            }
+            return false
+        }
+        if magicBE == fatMagic64 {
+            let count = Int(readUInt32BE(data, at: 4))
+            guard (1...32).contains(count), data.count >= 8 + count * 32 else { return false }
+            for i in 0..<count {
+                if readUInt32BE(data, at: 8 + i * 32) == cpuTypeArm64 { return true }
+            }
+            return false
+        }
+        return false
+    }
+
+    private static func readUInt32LE(_ data: Data, at offset: Int) -> UInt32 {
+        UInt32(data[offset])
+            | (UInt32(data[offset + 1]) << 8)
+            | (UInt32(data[offset + 2]) << 16)
+            | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readUInt32BE(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+}
+
+enum CodeSignatureInspector {
+    struct Identity: Equatable, Sendable {
+        let bundleID: String
+        let teamID: String
+    }
+
+    static func isValidTeamID(_ value: String) -> Bool {
+        value.count == 10 && value.allSatisfy { $0.isASCII && ($0.isUppercase || $0.isNumber) }
+    }
+
+    static func isValidBundleID(_ value: String) -> Bool {
+        guard (1...128).contains(value.count), !value.contains("..") else { return false }
+        return value.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*$"#, options: .regularExpression) != nil
+    }
+
+    static func developerIDRequirement(bundleID: String, teamID: String) -> String? {
+        guard isValidBundleID(bundleID), isValidTeamID(teamID) else { return nil }
+        return "anchor apple generic and identifier \"\(bundleID)\" "
+            + "and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ "
+            + "and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ "
+            + "and certificate leaf[subject.OU] = \"\(teamID)\""
+    }
+
+    static func signingIdentity(at bundleURL: URL) -> Identity? {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(bundleURL as CFURL, [], &staticCode) == errSecSuccess,
+            let staticCode
+        else { return nil }
+        var rawInfo: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(staticCode, flags, &rawInfo) == errSecSuccess,
+            let info = rawInfo as? [String: Any],
+            let bundleID = info[kSecCodeInfoIdentifier as String] as? String,
+            let teamID = info[kSecCodeInfoTeamIdentifier as String] as? String,
+            isValidBundleID(bundleID), isValidTeamID(teamID)
+        else { return nil }
+        return Identity(bundleID: bundleID, teamID: teamID)
+    }
+
+    static func defaultCodeValidityCheck(at appURL: URL, requirementString: String) -> Bool {
+        var requirement: SecRequirement?
+        guard
+            SecRequirementCreateWithString(requirementString as CFString, [], &requirement) == errSecSuccess,
+            let requirement
+        else { return false }
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(appURL as CFURL, [], &staticCode) == errSecSuccess,
+            let staticCode
+        else { return false }
+        let flags = SecCSFlags(
+            rawValue: kSecCSCheckNestedCode | kSecCSCheckAllArchitectures | kSecCSStrictValidate)
+        var errors: Unmanaged<CFError>?
+        let status = SecStaticCodeCheckValidityWithErrors(staticCode, flags, requirement, &errors)
+        errors?.release()
+        return status == errSecSuccess
+    }
+
+    static func defaultGatekeeperCheck(at appURL: URL) -> Bool {
+        let result = ProcessRunner.run(
+            executable: "/usr/sbin/spctl",
+            arguments: ["--assess", "--type", "execute", "--verbose=2", appURL.path],
+            timeout: 30)
+        return result.exitCode == 0
+    }
+
+    static func readBundleInfo(
+        at appURL: URL
+    ) -> (bundleID: String, version: AppVersion, minOS: String?, executable: String)? {
+        guard isRealDirectory(appURL) else { return nil }
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard isRealRegularFile(plistURL),
+            let attrs = try? FileManager.default.attributesOfItem(atPath: plistURL.path),
+            let size = attrs[.size] as? Int, (1...1_048_576).contains(size),
+            let data = try? Data(contentsOf: plistURL),
+            let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+            let bundleID = plist["CFBundleIdentifier"] as? String,
+            let versionString = plist["CFBundleShortVersionString"] as? String,
+            let version = AppVersion(versionString, allowPrefixV: false),
+            let executable = plist["CFBundleExecutable"] as? String,
+            !executable.isEmpty, !executable.contains("/"), executable != ".", executable != ".."
+        else { return nil }
+        let minOS = plist["LSMinimumSystemVersion"] as? String
+        return (bundleID, version, minOS, executable)
+    }
+
+    static func verifyCandidateApp(
+        at appURL: URL,
+        matching expected: Identity,
+        expectedVersion: AppVersion,
+        currentVersion: AppVersion,
+        osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        codeValidityCheck: (URL, String) -> Bool = defaultCodeValidityCheck,
+        gatekeeperCheck: (URL) -> Bool = defaultGatekeeperCheck
+    ) throws {
+        guard let info = readBundleInfo(at: appURL) else { throw UpdateError.invalidArchive }
+        guard info.bundleID == expected.bundleID else { throw UpdateError.invalidSignature }
+        guard info.version == expectedVersion, info.version > currentVersion else {
+            throw UpdateError.versionMismatch
+        }
+        if let minOS = info.minOS, !MinimumOSVersion.isSatisfied(minOS, by: osVersion) {
+            throw UpdateError.unsupportedOS(minOS)
+        }
+        let executableURL = appURL.appendingPathComponent("Contents/MacOS/\(info.executable)")
+        guard isRealRegularFile(executableURL), MachOInspector.supportsArm64(at: executableURL) else {
+            throw UpdateError.unsupportedArchitecture
+        }
+        guard let requirement = developerIDRequirement(bundleID: expected.bundleID, teamID: expected.teamID) else {
+            throw UpdateError.invalidSignature
+        }
+        guard codeValidityCheck(appURL, requirement) else { throw UpdateError.invalidSignature }
+        guard gatekeeperCheck(appURL) else { throw UpdateError.notNotarized }
+    }
+
+    static func isRealDirectory(_ url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
+        return attrs[.type] as? FileAttributeType == .typeDirectory
+    }
+
+    static func isRealRegularFile(_ url: URL) -> Bool {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
+        return attrs[.type] as? FileAttributeType == .typeRegular
+    }
+}
+
+enum ProcessRunner {
+    struct Output {
+        let exitCode: Int32
+        let stdout: Data
+        let stderr: Data
+    }
+
+    static func run(executable: String, arguments: [String], timeout: TimeInterval) -> Output {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.currentDirectoryURL = URL(fileURLWithPath: "/")
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"]
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        process.standardInput = FileHandle.nullDevice
+        do { try process.run() } catch { return Output(exitCode: -1, stdout: Data(), stderr: Data()) }
+        let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+        defer { watchdog.cancel() }
+        // 大量出力時のパイプデッドロックを防ぐため stderr を並行で読み切る。
+        var errData = Data()
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global().async {
+            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        group.wait()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit else {
+            return Output(exitCode: -1, stdout: outData, stderr: errData)
+        }
+        return Output(exitCode: process.terminationStatus, stdout: outData, stderr: errData)
+    }
+}
+
+enum QuarantineCleaner {
+    static func remove(from rootURL: URL) {
+        removexattr(rootURL.path, "com.apple.quarantine", XATTR_NOFOLLOW)
+        guard
+            let enumerator = FileManager.default.enumerator(
+                at: rootURL, includingPropertiesForKeys: nil, options: [])
+        else { return }
+        for case let item as URL in enumerator {
+            removexattr(item.path, "com.apple.quarantine", XATTR_NOFOLLOW)
+        }
+    }
+}
+
+struct PreparedUpdate: Equatable, Sendable {
+    let release: AppRelease
+    let stagedApp: URL
+    let stagingRoot: URL
+}
+
+enum UpdateInstaller {
+    static let helperFlag = "--apply-update"
+
+    static func updatesDirectory(in storeDirectory: URL) -> URL {
+        storeDirectory.appendingPathComponent("Updates", isDirectory: true)
+    }
+
+    static func lastFailureURL(in storeDirectory: URL) -> URL {
+        updatesDirectory(in: storeDirectory).appendingPathComponent("last-install-error.txt")
+    }
+
+    static func prepareUpdatesRoot(in storeDirectory: URL) throws -> URL {
+        let root = updatesDirectory(in: storeDirectory)
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: root.path) {
+            guard attrs[.type] as? FileAttributeType == .typeDirectory else {
+                throw UpdateError.installFailed("アップデート用フォルダを作成できません。")
+            }
+        } else {
+            try fm.createDirectory(
+                at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        return root
+    }
+
+    static func makeStagingRoot(in storeDirectory: URL) throws -> URL {
+        let root = try prepareUpdatesRoot(in: storeDirectory)
+        let staging = root.appendingPathComponent("staging-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        return staging
+    }
+
+    static func cleanupOldStaging(in storeDirectory: URL, keeping active: URL? = nil) {
+        let root = updatesDirectory(in: storeDirectory)
+        guard CodeSignatureInspector.isRealDirectory(root),
+            let items = try? FileManager.default.contentsOfDirectory(atPath: root.path)
+        else { return }
+        for name in items where name.hasPrefix("staging-") {
+            let item = root.appendingPathComponent(name, isDirectory: true)
+            if item.path == active?.path { continue }
+            try? FileManager.default.removeItem(at: item)
+        }
+    }
+
+    static func consumeLastFailure(in storeDirectory: URL) -> String? {
+        let file = lastFailureURL(in: storeDirectory)
+        guard CodeSignatureInspector.isRealRegularFile(file) else { return nil }
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let data = try? Data(contentsOf: file), data.count <= 4096,
+            let text = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+            !text.isEmpty
+        else { return nil }
+        return text
+    }
+
+    static func recordFailure(_ message: String, to errorFile: URL) {
+        let parent = errorFile.deletingLastPathComponent()
+        guard CodeSignatureInspector.isRealDirectory(parent) else { return }
+        if FileManager.default.fileExists(atPath: errorFile.path) {
+            guard CodeSignatureInspector.isRealRegularFile(errorFile) else { return }
+        }
+        let data = Data(String(message.prefix(500)).utf8)
+        try? data.write(to: errorFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: errorFile.path)
+    }
+
+    static func extractAndVerifyDMG(
+        _ dmgURL: URL,
+        release: AppRelease,
+        expectedIdentity: CodeSignatureInspector.Identity,
+        currentVersion: AppVersion,
+        stagingRoot: URL
+    ) throws -> URL {
+        let fm = FileManager.default
+        let mountPoint = stagingRoot.appendingPathComponent("mount", isDirectory: true)
+        try fm.createDirectory(
+            at: mountPoint, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let attach = ProcessRunner.run(
+            executable: "/usr/bin/hdiutil",
+            arguments: [
+                "attach", dmgURL.path, "-nobrowse", "-readonly", "-noautoopen",
+                "-mountpoint", mountPoint.path,
+            ],
+            timeout: 60)
+        guard attach.exitCode == 0 else {
+            try? fm.removeItem(at: mountPoint)
+            throw UpdateError.invalidArchive
+        }
+        let stagedApp = stagingRoot.appendingPathComponent("Nagi.app", isDirectory: true)
+        do {
+            defer {
+                let detach = ProcessRunner.run(
+                    executable: "/usr/bin/hdiutil",
+                    arguments: ["detach", mountPoint.path],
+                    timeout: 30)
+                if detach.exitCode != 0 {
+                    _ = ProcessRunner.run(
+                        executable: "/usr/bin/hdiutil",
+                        arguments: ["detach", mountPoint.path, "-force"],
+                        timeout: 15)
+                }
+                try? fm.removeItem(at: mountPoint)
+            }
+            let mountedApp = mountPoint.appendingPathComponent("Nagi.app", isDirectory: true)
+            guard CodeSignatureInspector.isRealDirectory(mountedApp) else {
+                throw UpdateError.invalidArchive
+            }
+            let copy = ProcessRunner.run(
+                executable: "/usr/bin/ditto",
+                arguments: [mountedApp.path, stagedApp.path],
+                timeout: 120)
+            guard copy.exitCode == 0 else { throw UpdateError.invalidArchive }
+        } catch {
+            try? fm.removeItem(at: stagedApp)
+            throw error
+        }
+        try? fm.removeItem(at: dmgURL)
+        do {
+            try CodeSignatureInspector.verifyCandidateApp(
+                at: stagedApp,
+                matching: expectedIdentity,
+                expectedVersion: release.version,
+                currentVersion: currentVersion)
+        } catch {
+            try? fm.removeItem(at: stagedApp)
+            throw error
+        }
+        QuarantineCleaner.remove(from: stagedApp)
+        return stagedApp
+    }
+
+    static func launchHelper(
+        prepared: PreparedUpdate,
+        targetApp: URL = Bundle.main.bundleURL,
+        storeDirectory: URL,
+        executableURL: URL? = Bundle.main.executableURL
+    ) -> Bool {
+        guard let executableURL else { return false }
+        let process = Process()
+        process.executableURL = executableURL
+        process.arguments = [
+            helperFlag,
+            String(ProcessInfo.processInfo.processIdentifier),
+            prepared.stagedApp.path,
+            targetApp.path,
+            prepared.stagingRoot.path,
+            lastFailureURL(in: storeDirectory).path,
+            prepared.release.version.raw,
+        ]
+        process.currentDirectoryURL = URL(fileURLWithPath: "/")
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    @discardableResult
+    static func handleHelperInvocationIfNeeded(arguments: [String] = CommandLine.arguments) -> Int32? {
+        guard arguments.count >= 2, arguments[1] == helperFlag else { return nil }
+        guard arguments.count == 8,
+            let parentPID = pid_t(arguments[2]), parentPID > 1,
+            let expectedVersion = AppVersion(arguments[7], allowPrefixV: false)
+        else { return 2 }
+        let stagedApp = URL(fileURLWithPath: arguments[3], isDirectory: true)
+        let targetApp = URL(fileURLWithPath: arguments[4], isDirectory: true)
+        let stagingRoot = URL(fileURLWithPath: arguments[5], isDirectory: true)
+        let errorFile = URL(fileURLWithPath: arguments[6])
+        guard stagedApp.path.hasPrefix("/"), targetApp.path.hasPrefix("/"),
+            targetApp.pathExtension == "app", stagingRoot.path.hasPrefix("/"),
+            stagingRoot.lastPathComponent.hasPrefix("staging-"),
+            stagingRoot.deletingLastPathComponent().lastPathComponent == "Updates",
+            errorFile.path.hasPrefix("/"),
+            errorFile.lastPathComponent == "last-install-error.txt",
+            errorFile.deletingLastPathComponent().lastPathComponent == "Updates"
+        else { return 2 }
+
+        waitForProcessExit(pid: parentPID, timeout: 30)
+        // Chromium 補助プロセスやファイル記述子の解放を少し待つ。
+        Thread.sleep(forTimeInterval: 0.25)
+
+        do {
+            try replaceBundle(
+                stagedApp: stagedApp,
+                targetApp: targetApp,
+                stagingRoot: stagingRoot,
+                expectedVersion: expectedVersion)
+            try? FileManager.default.removeItem(at: errorFile)
+            relaunchApplication(at: targetApp)
+            return 0
+        } catch {
+            let reason =
+                (error as? LocalizedError)?.errorDescription
+                ?? "アップデートを適用できませんでした。"
+            recordFailure(reason, to: errorFile)
+            if CodeSignatureInspector.isRealDirectory(targetApp) {
+                relaunchApplication(at: targetApp)
+            }
+            return 1
+        }
+    }
+
+    static func replaceBundle(
+        stagedApp: URL,
+        targetApp: URL,
+        stagingRoot: URL,
+        expectedVersion: AppVersion,
+        copyBundle: (URL, URL) throws -> Void = defaultCopyBundle,
+        verifyIncoming: (URL, URL, AppVersion) throws -> Void = defaultVerifyIncoming
+    ) throws {
+        let fm = FileManager.default
+        guard CodeSignatureInspector.isRealDirectory(stagedApp),
+            CodeSignatureInspector.isRealDirectory(targetApp)
+        else {
+            throw UpdateError.installFailed("置き換え対象のアプリが見つかりません。")
+        }
+        let parentDir = targetApp.deletingLastPathComponent()
+        guard CodeSignatureInspector.isRealDirectory(parentDir),
+            fm.isWritableFile(atPath: parentDir.path),
+            fm.isWritableFile(atPath: targetApp.path)
+        else {
+            throw UpdateError.installFailed("アプリの保存先を書き換える権限がありません。")
+        }
+        let token = UUID().uuidString
+        let incoming = parentDir.appendingPathComponent(".Nagi.update-\(token).app", isDirectory: true)
+        let backup = parentDir.appendingPathComponent(".Nagi.backup-\(token).app", isDirectory: true)
+        do {
+            try copyBundle(stagedApp, incoming)
+            try verifyIncoming(incoming, targetApp, expectedVersion)
+            QuarantineCleaner.remove(from: incoming)
+        } catch {
+            try? fm.removeItem(at: incoming)
+            throw error
+        }
+        guard rename(targetApp.path, backup.path) == 0 else {
+            try? fm.removeItem(at: incoming)
+            throw UpdateError.installFailed("現在のアプリを退避できませんでした。")
+        }
+        if rename(incoming.path, targetApp.path) != 0 {
+            _ = rename(backup.path, targetApp.path)
+            try? fm.removeItem(at: incoming)
+            throw UpdateError.installFailed("新しいアプリを配置できなかったため、元の状態に戻しました。")
+        }
+        try? fm.removeItem(at: backup)
+        if stagingRoot.lastPathComponent.hasPrefix("staging-"),
+            stagingRoot.deletingLastPathComponent().lastPathComponent == "Updates",
+            CodeSignatureInspector.isRealDirectory(stagingRoot)
+        {
+            try? fm.removeItem(at: stagingRoot)
+        }
+    }
+
+    static func defaultCopyBundle(from source: URL, to destination: URL) throws {
+        let result = ProcessRunner.run(
+            executable: "/usr/bin/ditto",
+            arguments: [source.path, destination.path],
+            timeout: 120)
+        guard result.exitCode == 0 else {
+            throw UpdateError.installFailed("新しいアプリを配置先へコピーできませんでした。")
+        }
+    }
+
+    static func defaultVerifyIncoming(_ incoming: URL, against targetApp: URL, expectedVersion: AppVersion) throws
+    {
+        guard let targetIdentity = CodeSignatureInspector.signingIdentity(at: targetApp),
+            let targetInfo = CodeSignatureInspector.readBundleInfo(at: targetApp)
+        else {
+            throw UpdateError.invalidSignature
+        }
+        try CodeSignatureInspector.verifyCandidateApp(
+            at: incoming,
+            matching: targetIdentity,
+            expectedVersion: expectedVersion,
+            currentVersion: targetInfo.version)
+    }
+
+    static func waitForProcessExit(pid: pid_t, timeout: TimeInterval) {
+        let kq = kqueue()
+        guard kq >= 0 else {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if kill(pid, 0) != 0 && errno == ESRCH { return }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            return
+        }
+        defer { close(kq) }
+        var change = kevent(
+            ident: UInt(pid),
+            filter: Int16(EVFILT_PROC),
+            flags: UInt16(EV_ADD | EV_ONESHOT),
+            fflags: UInt32(NOTE_EXIT),
+            data: 0,
+            udata: nil)
+        var event = kevent()
+        let seconds = Int(timeout)
+        let nanos = Int((timeout - Double(seconds)) * 1_000_000_000)
+        var spec = timespec(tv_sec: seconds, tv_nsec: nanos)
+        _ = kevent(kq, &change, 1, &event, 1, &spec)
+    }
+
+    private static func relaunchApplication(at appURL: URL) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = [appURL.path]
+        process.currentDirectoryURL = URL(fileURLWithPath: "/")
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try? process.run()
+    }
+}

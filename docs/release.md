@@ -67,3 +67,11 @@ hdiutil verify "$dmg"
 ```
 
 DMG を開き、アプリの署名、バージョン、起動、同梱ライセンスを確認します。GitHub Releases の対象タグが配布対象のコミットを指すことを確認し、DMG と `SHA256SUMS` をリリースの添付ファイルとして公開します。公開したファイルをダウンロードし直し、同じフォルダに置いて `shasum -a 256 -c SHA256SUMS` を実行します。
+
+## 4. 自動アップデートとの整合確認
+
+配布版の自動アップデートは GitHub Releases の最新安定版（`/releases/latest`）を参照します。公開時に以下がそろっていることを確認してください。
+
+- タグ名は `vX.Y.Z`（`Info.plist` の `CFBundleShortVersionString` と一致する 3 桁の安定版）であり、Draft や Pre-release にしないこと。
+- 添付ファイル名が `Nagi-<version>-macos-arm64.dmg` と `SHA256SUMS` に一致し、`SHA256SUMS` に DMG の SHA-256 が記載されていること。
+- `Nagi.app` が既存の配布版と同じ `CFBundleIdentifier`・同じ Developer ID チームで署名され、Apple の公証とチケット添付（`xcrun stapler staple`）が完了していること。

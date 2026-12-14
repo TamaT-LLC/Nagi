@@ -134,7 +134,17 @@ struct PageControls<Model: PageNavigation, Accessories: View>: View {
 private struct NavigationBar: View {
     @ObservedObject var browser: Browser
     @ObservedObject var defaultBrowser: DefaultBrowser
+    @ObservedObject var updater: AppUpdater
     var address: String { browser.tab?.address ?? "" }
+    private var showUpdateDot: Bool {
+        updater.hasUpdate || (browser.isDevelopmentBuild && browser.available != nil)
+    }
+    private var aboutMenuTitle: String {
+        if case .readyToInstall = updater.phase { return "Nagi について ・ 再起動して適用" }
+        if updater.hasUpdate { return "Nagi について ・ アップデートあり" }
+        if browser.isDevelopmentBuild && browser.available != nil { return "Nagi について ・ Chromium 更新あり" }
+        return "Nagi について"
+    }
     var body: some View {
         HStack(spacing: 4) {
             if !browser.sidebar { Color.clear.frame(width: 72) }
@@ -181,11 +191,11 @@ private struct NavigationBar: View {
                 Button("スペースの設定") { browser.panel = .editSpace }
                 Button(defaultBrowser.menuTitle) { browser.makeDefaultBrowser() }.disabled(
                     !defaultBrowser.canRequest)
-                Button(browser.available == nil ? "Nagi について" : "Nagi について ・ 更新あり") { browser.panel = .about }
+                Button(aboutMenuTitle) { browser.panel = .about }
             } label: {
                 Image(systemName: "ellipsis").frame(width: 26, height: 26).contentShape(Rectangle())
                     .overlay(alignment: .topTrailing) {
-                        if browser.available != nil { Circle().fill(.orange).frame(width: 7, height: 7) }
+                        if showUpdateDot { Circle().fill(.orange).frame(width: 7, height: 7) }
                     }
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("その他")
         }.font(.system(size: 13)).padding(.horizontal, 12).frame(height: 49)
@@ -222,7 +232,8 @@ struct BrowserWindow: View {
             if browser.sidebar && !browser.fullScreen { Sidebar(browser: browser) }
             VStack(spacing: 0) {
                 if !browser.fullScreen {
-                    NavigationBar(browser: browser, defaultBrowser: browser.defaultBrowser)
+                    NavigationBar(
+                        browser: browser, defaultBrowser: browser.defaultBrowser, updater: browser.updater)
                     if browser.showFind { FindBar(browser: browser) }
                 }
                 if !browser.failure.isEmpty || !browser.message.isEmpty {

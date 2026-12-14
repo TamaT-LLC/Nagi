@@ -8,6 +8,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private var actions: [() -> Void] = []
     private var keyMonitor: Any?
     private var pendingLinks = [URL]()
+    private(set) var pendingUpdate: PreparedUpdate?
 
     init(store: SessionStore) {
         self.store = store
@@ -58,7 +59,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             backing: .buffered, defer: false)
         self.window = window
         model.window = window
-        model.onStopped = { [weak self] in self?.finish() }
+        model.onStopped = { [weak self] prepared in
+            self?.pendingUpdate = prepared
+            self?.finish()
+        }
         SetBrowserWindow(window)
         window.title = "Nagi"
         window.titlebarAppearsTransparent = true
@@ -156,6 +160,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     func windowDidEndSheet(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
             self?.browser?.continueSpaceRemoval()
+            self?.browser?.continueUpdateRestart()
             self?.openPendingLinks()
         }
     }
@@ -166,6 +171,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     func applicationDidBecomeActive(_ notification: Notification) {
         browser?.defaultBrowser.refresh()
+        browser?.updater.refreshEligibility()
     }
 
     @objc private func makeDefaultBrowser(_ sender: NSMenuItem) {
@@ -199,9 +205,15 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         }
         let app = group("Nagi")
         add(app, "Nagi について", "") { b.panel = .about }
-        add(app, "Chromium の更新を確認…", "") {
+        add(app, "アップデートを確認…", "") {
             b.panel = .about
-            b.checkEngine(manual: true)
+            b.checkAppUpdate(manual: true)
+        }
+        if b.isDevelopmentBuild {
+            add(app, "Chromium の更新を確認…", "") {
+                b.panel = .about
+                b.checkEngine(manual: true)
+            }
         }
         app.addItem(
             withTitle: b.defaultBrowser.menuTitle, action: #selector(makeDefaultBrowser(_:)), keyEquivalent: ""
@@ -334,6 +346,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 }
 
+if let status = UpdateInstaller.handleHelperInvocationIfNeeded() {
+    exit(status)
+}
+
 let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("Nagi", isDirectory: true)
 let development = Bundle.main.bundleIdentifier?.hasSuffix(".development") == true
@@ -350,5 +366,12 @@ MainActor.assumeIsolated {
         RunChromium()
         // RunChromium が戻るまで Chromium は各プロファイルへ書き込むことがある。
         _ = store.retryRemovals()
+        if let prepared = controller.pendingUpdate {
+            if !UpdateInstaller.launchHelper(prepared: prepared, storeDirectory: store.directory) {
+                UpdateInstaller.recordFailure(
+                    "アップデート用のプロセスを起動できませんでした。",
+                    to: UpdateInstaller.lastFailureURL(in: store.directory))
+            }
+        }
     }
 }

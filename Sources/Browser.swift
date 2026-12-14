@@ -49,6 +49,8 @@ struct Download: Identifiable {
 @MainActor final class Browser: ObservableObject {
     let store: SessionStore
     let defaultBrowser = DefaultBrowser()
+    let updater: AppUpdater
+    let isDevelopmentBuild = Bundle.main.bundleIdentifier?.hasSuffix(".development") == true
     @Published private(set) var session: Session { didSet { scheduleSave() } }
     @Published private(set) var navigation: [UUID: NavigationState] = [:]
     @Published private(set) var feed = Feed()
@@ -69,7 +71,10 @@ struct Download: Identifiable {
     @Published private(set) var latestEngine = UserDefaults.standard.string(forKey: "lastEngine").flatMap(
         Engine.init)
     @Published private(set) var checkedAt = UserDefaults.standard.object(forKey: "lastEngineCheck") as? Date
-    @Published var automaticCheck = UserDefaults.standard.object(forKey: "checkEngine") as? Bool ?? true {
+    @Published var automaticCheck =
+        UserDefaults.standard.object(forKey: "checkEngine") as? Bool
+        ?? (Bundle.main.bundleIdentifier?.hasSuffix(".development") == true)
+    {
         didSet {
             UserDefaults.standard.set(automaticCheck, forKey: "checkEngine")
             if automaticCheck { checkEngine() }
@@ -104,7 +109,9 @@ struct Download: Identifiable {
     @Published private(set) var fullScreenID: UUID?
     private var enteredFullScreen = false
     weak var window: NSWindow?
-    var onStopped: (() -> Void)?
+    var onStopped: ((PreparedUpdate?) -> Void)?
+    private var restartAfterShutdown = false
+    private var pendingUpdateRestart = false
     var currentDownloads: [Download] { downloads.filter { $0.spaceID == space.id } }
     var fullScreen: Bool { fullScreenID != nil }
     var canImport: Bool {
@@ -122,10 +129,21 @@ struct Download: Identifiable {
     init(store: SessionStore, session: Session) {
         self.store = store
         self.session = session
+        self.updater = AppUpdater(storeDirectory: store.directory)
+        self.updater.onAutomaticUpdateAvailable = { [weak self] release in
+            self?.toast("Nagi \(release.version.raw) を利用できます。「Nagi について」からアップデートできます")
+        }
+        self.updater.onPreviousInstallError = { [weak self] message in
+            self?.toast(message)
+        }
+        self.updater.onReadyToRestart = { [weak self] in
+            self?.restartForUpdate()
+        }
     }
 
     func begin() {
         do { try store.write(session, backup: true) } catch { toast("復元用のコピーを保存できません") }
+        updater.begin()
         checkEngine()
         sweep(startup: true)
         restoreIcons()
@@ -178,9 +196,39 @@ struct Download: Identifiable {
     func tick() {
         guard !stopped, !busy else { return }
         now = Date()
+        updater.check()
         checkEngine()
         sweep()
         if now.timeIntervalSince(lastAttempt) >= 295 { refresh() }
+    }
+
+    func checkAppUpdate(manual: Bool = false) {
+        guard !stopped else { return }
+        updater.check(manual: manual)
+    }
+
+    private func restartForUpdate() {
+        guard !stopped else {
+            updater.cancelPendingRestart()
+            return
+        }
+        guard case .about = panel else {
+            let version = updater.availableRelease?.version.raw ?? ""
+            updater.cancelPendingRestart()
+            toast("Nagi \(version) の準備が完了しました。「Nagi について」から再起動して適用できます")
+            return
+        }
+        pendingUpdateRestart = true
+        panel = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.continueUpdateRestart()
+        }
+    }
+
+    func continueUpdateRestart() {
+        guard pendingUpdateRestart, window?.attachedSheet == nil else { return }
+        pendingUpdateRestart = false
+        shutdown(forUpdate: true)
     }
 
     func makeDefaultBrowser() {
@@ -276,9 +324,13 @@ struct Download: Identifiable {
         } catch { failure = "タブを保存できません。空き容量とアクセス権を確認してください。" }
     }
 
-    func shutdown() {
-        guard !stopped, !busy else { return }
+    func shutdown(forUpdate: Bool = false) {
+        guard !stopped, !busy else {
+            if forUpdate { updater.cancelPendingRestart() }
+            return
+        }
         guard transferring.isEmpty else {
+            if forUpdate { updater.cancelPendingRestart() }
             guard let transfer = downloads.first(where: \.active),
                 let position = session.spaces.firstIndex(where: { $0.id == transfer.spaceID })
             else { return }
@@ -288,9 +340,14 @@ struct Download: Identifiable {
             return
         }
         guard closing.isEmpty else {
+            if forUpdate { updater.cancelPendingRestart() }
             toast("タブを閉じています")
             return
         }
+        if !forUpdate {
+            updater.cancelPendingRestart()
+        }
+        restartAfterShutdown = forUpdate
         exitVideo()
         busy = true
         CloseBrowserTools { [weak self] allowed in
@@ -309,9 +366,12 @@ struct Download: Identifiable {
                     return
                 }
                 self.stopped = true
+                let prepared = self.restartAfterShutdown ? self.updater.consumePendingInstall() : nil
+                self.restartAfterShutdown = false
+                self.updater.stop()
                 self.iconTask?.cancel()
                 self.refreshTimer?.invalidate()
-                self.onStopped?()
+                self.onStopped?(prepared)
                 StopChromium()
             }
         }
@@ -344,6 +404,10 @@ struct Download: Identifiable {
         finish = nil
         closeQueue = []
         busy = false
+        if restartAfterShutdown {
+            restartAfterShutdown = false
+            updater.cancelPendingRestart()
+        }
         display()
     }
 

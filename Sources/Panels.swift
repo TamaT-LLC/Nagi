@@ -197,11 +197,153 @@ private struct DefaultBrowserRow: View {
     }
 }
 
-struct AboutPanel: View {
-    @ObservedObject var browser: Browser
-    private var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+private struct AppUpdateRow: View {
+    @ObservedObject var updater: AppUpdater
+    let openURL: (URL) -> Void
+
+    private static func bytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, count), countStyle: .file)
     }
+
+    private var symbol: String {
+        switch updater.phase {
+        case .upToDate: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        case .available, .downloading, .verifying, .readyToInstall, .installing:
+            return "arrow.down.circle.fill"
+        case .idle, .checking: return "arrow.down.circle"
+        }
+    }
+
+    private var symbolColor: Color {
+        switch updater.phase {
+        case .failed: return .orange
+        case .upToDate, .available, .downloading, .verifying, .readyToInstall, .installing:
+            return .accentColor
+        case .idle, .checking: return .secondary
+        }
+    }
+
+    private var summary: String {
+        switch updater.phase {
+        case .idle:
+            return "まだアップデートを確認していません。"
+        case .checking:
+            return "GitHub Releases を確認中…"
+        case .upToDate:
+            if let date = updater.checkedAt {
+                return "最新のバージョンです（\(date.formatted(date: .abbreviated, time: .shortened))）"
+            }
+            return "最新のバージョンです。"
+        case .available(let release):
+            return "Nagi \(release.version.raw) を利用できます。"
+        case .downloading(let release, _, _):
+            return "Nagi \(release.version.raw) をダウンロード中…"
+        case .verifying(let release):
+            return "Nagi \(release.version.raw) の署名と公証を検証中…"
+        case .readyToInstall(let prepared):
+            return "Nagi \(prepared.release.version.raw) の準備が完了しました。"
+        case .installing(let release):
+            return "Nagi \(release.version.raw) を適用するため再起動しています…"
+        case .failed(_, let release):
+            if let release {
+                return "Nagi \(release.version.raw) のアップデートを完了できませんでした。"
+            }
+            return "アップデートを確認できませんでした。"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).font(.title2).foregroundStyle(symbolColor)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Nagi のアップデート").font(.headline)
+                    Text(summary).font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            switch updater.phase {
+            case .downloading(_, let received, let total):
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(value: Double(received), total: Double(max(total, 1)))
+                    HStack {
+                        Text("\(Self.bytes(received)) / \(Self.bytes(total))")
+                            .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        Spacer()
+                        Button("キャンセル") { updater.cancelDownload() }
+                    }
+                }
+            case .verifying:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("SHA-256 と Developer ID 署名を確認しています…")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            case .installing:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("タブを保存して終了しています…")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            case .available(let release):
+                if updater.eligibility.isEligible {
+                    HStack {
+                        Button("アップデートして再起動") { updater.startUpdate() }
+                            .buttonStyle(.borderedProminent)
+                        Button("リリースノート") { openURL(release.pageURL) }
+                        Spacer()
+                    }
+                } else {
+                    if let reason = updater.eligibility.reason {
+                        Text(reason).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack {
+                        Button("リリースページを開く") { openURL(release.pageURL) }
+                            .buttonStyle(.borderedProminent)
+                        Spacer()
+                    }
+                }
+            case .readyToInstall(let prepared):
+                HStack {
+                    Button("再起動して適用") { updater.startUpdate() }
+                        .buttonStyle(.borderedProminent)
+                    Button("リリースノート") { openURL(prepared.release.pageURL) }
+                    Spacer()
+                    Button("破棄") { updater.discardPreparedUpdate() }
+                }
+            case .failed(let message, let release):
+                Text(message).font(.callout).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    if release != nil, updater.eligibility.isEligible {
+                        Button("再試行") { updater.startUpdate() }
+                            .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("今すぐ確認") { updater.check(manual: true) }
+                    }
+                    if let release {
+                        Button("リリースページを開く") { openURL(release.pageURL) }
+                    }
+                    Spacer()
+                }
+            case .idle, .checking, .upToDate:
+                HStack {
+                    Button("今すぐ確認") { updater.check(manual: true) }.disabled(updater.isBusy)
+                    Button("リリース一覧") { openURL(AppRelease.releasesPageURL) }
+                    Spacer()
+                }
+            }
+            Toggle("1 日に 1 回、アップデートを自動で確認", isOn: $updater.automaticCheck)
+        }.onAppear { updater.refreshEligibility() }
+    }
+}
+
+private struct EngineUpdateContent: View {
+    @ObservedObject var browser: Browser
+
     private var status: String {
         if browser.checking { return "公式の配布一覧を確認中…" }
         if browser.updateError { return "更新を確認できません。通信状態をご確認ください。" }
@@ -211,6 +353,32 @@ struct AboutPanel: View {
         }
         return "まだ更新を確認していません。"
     }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("CEF \(Engine.current?.name ?? "—")").font(.caption).foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            Text(status).font(.callout).fixedSize(horizontal: false, vertical: true)
+            Toggle("1 日に 1 回、CEF の安定版を確認", isOn: $browser.automaticCheck)
+            Text("エンジンの個別更新は開発・ソースビルド向けです。update-engine.sh で新版をビルドできます。")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("CEF を確認") { browser.checkEngine(manual: true) }.disabled(browser.checking)
+                Button("CEF 公式サイト") { browser.manage("https://cef-builds.spotifycdn.com/index.html") }
+                Spacer()
+            }
+        }
+    }
+}
+
+struct AboutPanel: View {
+    @ObservedObject var browser: Browser
+    @State private var showEngineDetails = false
+
+    private var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+    }
+
     var body: some View {
         VStack(spacing: 14) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 72, height: 72)
@@ -220,24 +388,30 @@ struct AboutPanel: View {
             Divider()
             DefaultBrowserRow(model: browser.defaultBrowser, request: browser.makeDefaultBrowser)
             Divider()
-            VStack(alignment: .leading, spacing: 10) {
-                Text(status).font(.callout).fixedSize(horizontal: false, vertical: true)
-                Toggle("1 日に 1 回、CEF の安定版を確認", isOn: $browser.automaticCheck)
-                Text("更新の適用は手動です。ソースに含まれる update-engine.sh で新版をビルドできます。")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                HStack {
-                    Button("今すぐ確認") { browser.checkEngine(manual: true) }.disabled(browser.checking)
-                    Button("CEF 公式サイト") { browser.manage("https://cef-builds.spotifycdn.com/index.html") }
-                    Spacer()
-                    Button("ライセンス") {
-                        if let url = Bundle.main.url(forResource: "LICENSE", withExtension: "txt") {
-                            NSWorkspace.shared.activateFileViewerSelecting([url])
-                        }
-                    }.buttonStyle(.link)
+            AppUpdateRow(updater: browser.updater) { url in
+                browser.manage(url.absoluteString)
+            }
+            Divider()
+            if browser.isDevelopmentBuild {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Chromium エンジン（開発向け）").font(.headline)
+                    EngineUpdateContent(browser: browser)
+                }
+            } else {
+                DisclosureGroup("Chromium エンジンの詳細", isExpanded: $showEngineDetails) {
+                    EngineUpdateContent(browser: browser).padding(.top, 8)
                 }
             }
             Divider()
-            Button("閉じる") { browser.panel = nil }.keyboardShortcut(.defaultAction)
-        }.padding(25).frame(width: 436)
+            HStack {
+                Button("ライセンス") {
+                    if let url = Bundle.main.url(forResource: "LICENSE", withExtension: "txt") {
+                        NSWorkspace.shared.activateFileViewerSelecting([url])
+                    }
+                }.buttonStyle(.link)
+                Spacer()
+                Button("閉じる") { browser.panel = nil }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(25).frame(width: 456)
     }
 }

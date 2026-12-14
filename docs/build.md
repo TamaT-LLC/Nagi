@@ -29,7 +29,7 @@ PR のマージ判断には PR 用の結果を使います。main の CI はマ�
 
 ## Chromium の更新
 
-更新の検出とビルドを分けています。アプリは新しい実行コードを自動で取得したり署名したりしません。確認結果は CEF 公式の Apple Silicon 向け安定版との比較です。Google Chrome 本体や Nagi 本体の最新版を判定するものではありません。
+CEF 単体の更新確認とビルドは開発・ソースビルド向けの仕組みです。配布版の利用者向けには、GitHub Releases から署名・公証済みの Nagi 本体を検証して置き換える自動アップデート機能を提供しています。アプリは CEF のアーカイブを自動で取得したり署名したりしません。確認結果は CEF 公式の Apple Silicon 向け安定版との比較です。Google Chrome 本体や Nagi 本体の最新版を判定するものではありません。
 
 ```bash
 ./update-engine.sh --check
@@ -63,5 +63,6 @@ NAGI_SIGN_IDENTITY='<同じ開発者の署名 ID>' ./update-engine.sh --build
 | `Sources/Sidebar.swift`、`Window.swift`、`Panels.swift`、`PanelTools.swift` | SwiftUI のサイドバー、ナビゲーションと各パネル |
 | `Sources/PinnedTabs.swift`、`SidebarDrag.swift`、`TabPlacement.swift` | 固定欄の表示、URL 入力、サイドバー内のドラッグと移動先の判定 |
 | `Sources/Scenery.swift`、`Landscape.swift`、`QuickOpen.swift` | 新規タブの風景、時計、検索候補 |
-| `Sources/Pulls.swift`、`Engine.swift` | GitHub と CEF の更新確認 |
-| `Tests/Tests.swift`、`Tests/DefaultBrowserTests.swift`、`Tests/FaviconTests.swift`、`Tests/SpaceRemovalTests.swift` | 外部通信を使わない 374 項目の確認 |
+| `Sources/Pulls.swift`、`Engine.swift` | GitHub の PR 取得と CEF の更新確認 |
+| `Sources/Updater.swift`、`UpdateInstaller.swift` | GitHub Releases を使った Nagi 本体の更新確認、SHA-256・署名・公証検証、再起動置換 |
+| `Tests/Tests.swift`、`Tests/DefaultBrowserTests.swift`、`Tests/UpdaterTests.swift`、`Tests/FaviconTests.swift`、`Tests/SpaceRemovalTests.swift` | 外部通信を使わない 472 項目の確認 |
