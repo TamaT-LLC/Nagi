@@ -787,6 +787,21 @@ enum UpdateInstaller {
         }
     }
 
+    static func quarantineDamagedPendingLinks(in storeDirectory: URL) throws -> URL {
+        let source = pendingLinksURL(in: storeDirectory)
+        let dir = source.deletingLastPathComponent()
+        guard CodeSignatureInspector.isRealDirectory(dir) else {
+            throw UpdateError.installFailed("アップデート用フォルダが見つかりません。")
+        }
+        let stamp = Int(Date().timeIntervalSince1970)
+        let token = String(UUID().uuidString.prefix(8))
+        let backup = dir.appendingPathComponent("pending-links-damaged-\(stamp)-\(token).json")
+        guard rename(source.path, backup.path) == 0 else {
+            throw UpdateError.installFailed("破損した保留 URL ファイルを別名で保全できませんでした。")
+        }
+        return backup
+    }
+
     static func prepareUpdatesRoot(in storeDirectory: URL) throws -> URL {
         let root = updatesDirectory(in: storeDirectory)
         let fm = FileManager.default
@@ -913,7 +928,11 @@ enum UpdateInstaller {
         if (try? FileManager.default.attributesOfItem(atPath: errorFile.path)) != nil {
             guard CodeSignatureInspector.isRealRegularFile(errorFile) else { return }
         }
-        let data = Data(String(message.prefix(500)).utf8)
+        var text = String(message.prefix(2000))
+        while text.utf8.count > 4000, !text.isEmpty {
+            text = String(text.dropLast(min(text.count, 32)))
+        }
+        let data = Data(text.utf8)
         try? data.write(to: errorFile, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: errorFile.path)
     }
@@ -1302,15 +1321,15 @@ enum UpdateInstaller {
             throw ReplaceFailure(message: "新しいアプリと現在のアプリを置き換えられませんでした。", oldAppAvailable: true)
         }
 
-        // targetApp が自分で配置した新版 (expectedCandidate) のままで、復元後の targetApp も期待どおりの場合のみ新版を削除する。
-        // 外部処理が別版を配置していた場合や復元先を確認できない場合は、どちらも削除せず配置情報を残す。
+        // targetApp が自分で配置した新版 (expectedCandidate) のままで、復元後の targetApp も期待どおりの場合のみ復元成功とする。
+        // パス基準の再帰削除は確認と削除の間の差し替えを防げないため、ロールバック時は incoming を削除せず退避先を報告する。
         func safeRollback(
             expectedRestored: TargetSnapshot?,
             restoredMessage: String,
             changedExternallyMessage: String,
             failedMessage: String
         ) -> ReplaceFailure {
-            let recoveryDetail = "（現在のアプリ: \(targetApp.path)、退避先: \(incoming.lastPathComponent)）"
+            let recoveryDetail = "（退避先: \(incoming.lastPathComponent)、配置先: \(targetApp.path)）"
             guard TargetSnapshot.capture(at: targetApp) == expectedCandidate else {
                 return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
             }
@@ -1319,11 +1338,12 @@ enum UpdateInstaller {
             }
             if TargetSnapshot.capture(at: incoming) == expectedCandidate {
                 if let expectedRestored, TargetSnapshot.capture(at: targetApp) == expectedRestored {
-                    try? fm.removeItem(at: incoming)
-                    return ReplaceFailure(message: restoredMessage, oldAppAvailable: true)
+                    return ReplaceFailure(
+                        message: restoredMessage + "（退避ファイル: \(incoming.lastPathComponent)）",
+                        oldAppAvailable: true)
                 }
                 if expectedRestored == nil {
-                    // 復元先のスナップショットを取得できなかった場合は新版も削除せず、両方の配置を報告する。
+                    // 復元先のスナップショットを取得できなかった場合は両方を保持し、配置を報告する。
                     return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
                 }
             }

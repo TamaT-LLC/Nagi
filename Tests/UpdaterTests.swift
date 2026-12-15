@@ -528,17 +528,19 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     try fm.createDirectory(at: emptyMount, withIntermediateDirectories: false)
     let (lockedStaging, ownerLease) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
     let (keepStaging, keepLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
-    defer { keepLock.release() }
+    // keeping: のパス保護を所有ロックと独立して検証するため、最初の清掃前に keepLock を解放する。
+    keepLock.release()
     check(
         lockedStaging.lastPathComponent.hasPrefix("staging-")
-            && UpdateInstaller.isStagingInUse(lockedStaging),
-        "makeOwnedStagingRoot は公開時点で親ロックを保持している")
+            && UpdateInstaller.isStagingInUse(lockedStaging)
+            && !UpdateInstaller.isStagingInUse(keepStaging),
+        "makeOwnedStagingRoot は公開時点で親ロックを保持し、解放済み領域はロックなしになる")
     UpdateInstaller.cleanupOldStaging(in: storeDir, keeping: keepStaging)
     check(
         !fm.fileExists(atPath: staleStaging.path) && !fm.fileExists(atPath: orphanCreating.path)
             && !fm.fileExists(atPath: mountedStale.path)
             && fm.fileExists(atPath: keepStaging.path) && fm.fileExists(atPath: lockedStaging.path),
-        "古い領域・異常終了で残った .creating-*・空の mount を含む未ロック領域を削除し、使用中を保護")
+        "古い領域・.creating-*・空の mount を削除し、keeping パス指定とリース保護をそれぞれ維持")
     let helperLease = FileLock.acquireExclusiveNonBlocking(at: UpdateInstaller.helperLockURL(in: lockedStaging))
     check(helperLease != nil, "ヘルパーへのオーバーラップリースを取得")
     ownerLease.release()
@@ -614,6 +616,14 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     UpdateInstaller.recordFailure("署名を確認できませんでした。", to: errorFile)
     check(UpdateInstaller.consumeLastFailure(in: storeDir) == "署名を確認できませんでした。", "前回の適用失敗を読み取り")
     check(UpdateInstaller.consumeLastFailure(in: storeDir) == nil, "読み取り後は失敗記録を削除")
+    let longFailure =
+        "復元失敗（退避先: .Nagi.update-12345678.app、配置先: /"
+        + String(repeating: "very-long-folder/", count: 40) + "Nagi.app）"
+    UpdateInstaller.recordFailure(longFailure, to: errorFile)
+    let consumedLongFailure = UpdateInstaller.consumeLastFailure(in: storeDir)
+    check(
+        consumedLongFailure == longFailure && consumedLongFailure?.contains(".Nagi.update-12345678.app") == true,
+        "長い配置先パスでも退避先名を含めて失敗記録を欠落せず保持")
 
     // 再起動をまたぐ外部 URL の引き継ぎ（マージ・サイズ上限・不正ファイル拒否・破損時保持）
     let linkA = URL(string: "https://example.org/a")!
@@ -625,7 +635,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check((try UpdateInstaller.consumePendingLinks(in: storeDir)) == [linkA, linkB, linkC], "安全な外部 URL をマージ保存・復元")
     check((try UpdateInstaller.consumePendingLinks(in: storeDir)).isEmpty, "復元後は引き継ぎファイルを削除")
 
-    // 破損した pending-links.json はエラーを返し、ファイルを削除せずに保持する
+    // 破損した pending-links.json はエラーを返し、別名で保全した後は今後の保存を再開できる
     let pendingFile = UpdateInstaller.pendingLinksURL(in: storeDir)
     try Data("{broken json".utf8).write(to: pendingFile)
     do {
@@ -634,7 +644,15 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     } catch {
         check(fm.fileExists(atPath: pendingFile.path), "復号失敗時に保留 URL ファイルを削除せず保持")
     }
-    try fm.removeItem(at: pendingFile)
+    let quarantinedPending = try UpdateInstaller.quarantineDamagedPendingLinks(in: storeDir)
+    let quarantinedContent = try String(contentsOf: quarantinedPending, encoding: .utf8)
+    check(
+        !fm.fileExists(atPath: pendingFile.path) && fm.fileExists(atPath: quarantinedPending.path)
+            && quarantinedContent == "{broken json",
+        "破損した保留 URL ファイルを別名で保全して元の内容を維持")
+    try UpdateInstaller.savePendingLinks([linkA], in: storeDir)
+    check((try UpdateInstaller.consumePendingLinks(in: storeDir)) == [linkA], "破損ファイル保全後は新規保存と復元を再開できる")
+    try fm.removeItem(at: quarantinedPending)
 
     // 引き継ぎファイルを読めても削除できなければエラーを返し、重複開封を防ぐ
     let roPendingStore = work.appendingPathComponent("ReadOnlyPendingStore", isDirectory: true)
@@ -806,19 +824,26 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             })
         check(false, "外部置換を検知して中止")
     } catch let error as UpdateInstaller.ReplaceFailure {
-        check(error.oldAppAvailable && !relaunchCalledAfterMismatch, "外部変更時は起動せず自動復元する")
+        check(
+            error.oldAppAvailable && !relaunchCalledAfterMismatch && error.message.contains(".Nagi.update-"),
+            "外部変更時は起動せず自動復元し退避ファイル名を報告")
     }
     let preservedExternal = try String(
         contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
     let leftoversAfterExternal = try fm.contentsOfDirectory(atPath: installDir.path).filter {
         $0.hasPrefix(".Nagi.")
     }
-    check(preservedExternal == "external-0.3.0" && leftoversAfterExternal.isEmpty, "外部が配置した 0.3.0 を維持して候補のみ削除")
+    check(
+        preservedExternal == "external-0.3.0" && leftoversAfterExternal.count == 1,
+        "外部が配置した 0.3.0 を維持しロールバック時は退避候補を削除せず残す")
+    for leftover in leftoversAfterExternal {
+        try fm.removeItem(at: installDir.appendingPathComponent(leftover))
+    }
     // 次テストのために targetApp を 0.1.0 に戻す
     try fm.removeItem(at: targetApp)
     try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
 
-    // 新版の起動失敗時は旧版へ復元し、壊れた新版を削除する
+    // 新版の起動失敗時は旧版へ復元し、退避候補は削除せず報告する
     do {
         try UpdateInstaller.replaceBundleAndRelaunch(
             stagedApp: stagedNewApp,
@@ -832,7 +857,9 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             relaunch: { _ in false })
         check(false, "新版起動失敗時はロールバックして失敗を返す")
     } catch let error as UpdateInstaller.ReplaceFailure {
-        check(error.oldAppAvailable, "起動失敗後のロールバック成功で旧版を復元")
+        check(
+            error.oldAppAvailable && error.message.contains(".Nagi.update-"),
+            "起動失敗後のロールバック成功で旧版を復元し退避ファイル名を報告")
     }
     let restoredMarker = try String(
         contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
@@ -840,8 +867,11 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         $0.hasPrefix(".Nagi.")
     }
     check(
-        restoredMarker == "old-version" && leftoversAfterRollback.isEmpty,
-        "起動失敗後に旧版へ復元し壊れた新版を削除")
+        restoredMarker == "old-version" && leftoversAfterRollback.count == 1,
+        "起動失敗後に旧版へ復元し、安全のためロールバック時は退避候補を削除せず残す")
+    for leftover in leftoversAfterRollback {
+        try fm.removeItem(at: installDir.appendingPathComponent(leftover))
+    }
 
     // 起動失敗を待つ間に外部処理が targetApp を別版 (0.3.0) に差し替えた場合は C を上書き・削除しない
     do {

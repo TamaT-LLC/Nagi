@@ -102,10 +102,40 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 let alert = NSAlert()
                 alert.alertStyle = .warning
                 alert.messageText = "引き継いだ外部リンクを読み込めませんでした"
-                alert.informativeText = detail + "\nファイルは削除せずに保持しています。\n" + path
+                alert.informativeText =
+                    detail
+                    + "\nファイルは削除せずに保持しています。「別名で保全して続行」を選ぶと元のファイルを残したまま今後のアップデートを再開できます。\n"
+                    + path
                 alert.addButton(withTitle: "再試行")
+                alert.addButton(withTitle: "別名で保全して続行")
                 alert.addButton(withTitle: "後で確認")
-                if alert.runModal() != .alertFirstButtonReturn { break }
+                let response = alert.runModal()
+                if response == .alertFirstButtonReturn {
+                    continue
+                }
+                if response == .alertSecondButtonReturn {
+                    do {
+                        let backup = try UpdateInstaller.quarantineDamagedPendingLinks(in: store.directory)
+                        let info = NSAlert()
+                        info.alertStyle = .informational
+                        info.messageText = "破損したファイルを別名で保全しました"
+                        info.informativeText = "元のファイルは次の場所に残しています。\n" + backup.path
+                        info.addButton(withTitle: "閉じる")
+                        info.runModal()
+                        break
+                    } catch {
+                        let moveError = NSAlert()
+                        moveError.alertStyle = .warning
+                        moveError.messageText = "別名で保全できませんでした"
+                        moveError.informativeText =
+                            (error as? LocalizedError)?.errorDescription
+                            ?? "ファイルを移動できませんでした。権限を確認して再試行してください。"
+                        moveError.addButton(withTitle: "閉じる")
+                        moveError.runModal()
+                        continue
+                    }
+                }
+                break
             }
         }
         openPendingLinks()
@@ -536,6 +566,10 @@ MainActor.assumeIsolated {
                         confirm.addButton(withTitle: "キャンセル")
                         confirm.addButton(withTitle: "破棄して中止")
                         if confirm.runModal() == .alertSecondButtonReturn {
+                            if stillCopiedAtConfirm, NSPasteboard.general.changeCount != copiedChangeCount {
+                                // 確認ダイアログ表示中にクリップボードが上書きされた場合は破棄せず一覧へ戻す。
+                                continue
+                            }
                             linksSaved = false
                             UpdateInstaller.recordFailure(
                                 detail,

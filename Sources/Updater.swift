@@ -812,32 +812,25 @@ final class AppUpdater: ObservableObject {
         }
         installBlockedReason = nil
         readyBannerDismissed = false
-        let stagingRoot: URL
-        let ownerLock: FileLock
-        do {
-            let owned = try UpdateInstaller.makeOwnedStagingRoot(in: storeDirectory)
-            stagingRoot = owned.root
-            ownerLock = owned.lock
-        } catch {
-            let reason =
-                (error as? LocalizedError)?.errorDescription
-                ?? "アップデート用の一時フォルダを作成できませんでした。"
-            phase = .failed(reason, release)
-            return
-        }
-        scheduleOldStagingCleanup(keeping: stagingRoot)
         let token = UUID()
         let cancelToken = CancelToken()
         let cleanupGroup = workerCleanupGroup
         let handoff = StagingHandoff(cleanupGroup: cleanupGroup)
         let tracker = inFlightStaging
+        let store = storeDirectory
         operationID = token
         activeCancelToken = cancelToken
         activeHandoff = handoff
-        activeStagingRoot = stagingRoot
+        activeStagingRoot = nil
         autoRestartWhenReady = true
         phase = .downloading(release, received: 0, total: release.dmgSize)
         let preparer = prepareUpdate
+        let reportStagingRoot: @Sendable (URL) -> Void = { [weak self] root in
+            Task { @MainActor in
+                guard let self, self.operationID == token, !cancelToken.isCancelled else { return }
+                self.activeStagingRoot = root
+            }
+        }
         let reportProgress: @Sendable (Int64, Int64) -> Void = { [weak self] received, total in
             Task { @MainActor in
                 guard let self, self.operationID == token,
@@ -854,25 +847,46 @@ final class AppUpdater: ObservableObject {
                 self.phase = .verifying(release)
             }
         }
-        // マウント解除と失敗・キャンセル時の一時領域削除を MainActor に依存しないワーカー側で完結させる。
+        // ステージング作成・マウント解除・失敗/キャンセル時削除をすべて MainActor の外で完結させる。
         cleanupGroup.enter()
-        tracker.insert(stagingRoot)
         let worker = Task.detached(priority: .userInitiated) { () -> Result<PreparedUpdate, Error> in
+            var stagingRoot: URL?
+            var ownerLock: FileLock?
             var handedOff = false
             defer {
                 if !handedOff {
-                    try? FileManager.default.removeItem(at: stagingRoot)
-                    ownerLock.release()
+                    if let root = stagingRoot {
+                        try? FileManager.default.removeItem(at: root)
+                    }
+                    ownerLock?.release()
                 }
-                tracker.remove(stagingRoot)
+                if let root = stagingRoot {
+                    tracker.remove(root)
+                }
                 cleanupGroup.leave()
             }
             do {
-                let prepared = try await preparer(release, stagingRoot, reportProgress, reportVerifying)
                 if cancelToken.isCancelled || Task.isCancelled {
                     return .failure(UpdateError.cancelled)
                 }
-                guard handoff.deliver(stagingRoot: stagingRoot, ownerLock: ownerLock) else {
+                let owned = try UpdateInstaller.makeOwnedStagingRoot(in: store)
+                stagingRoot = owned.root
+                ownerLock = owned.lock
+                tracker.insert(owned.root)
+                if cancelToken.isCancelled || Task.isCancelled {
+                    return .failure(UpdateError.cancelled)
+                }
+                reportStagingRoot(owned.root)
+                cleanupGroup.enter()
+                Task.detached(priority: .utility) {
+                    defer { cleanupGroup.leave() }
+                    UpdateInstaller.cleanupOldStaging(in: store, keeping: owned.root)
+                }
+                let prepared = try await preparer(release, owned.root, reportProgress, reportVerifying)
+                if cancelToken.isCancelled || Task.isCancelled {
+                    return .failure(UpdateError.cancelled)
+                }
+                guard handoff.deliver(stagingRoot: owned.root, ownerLock: owned.lock) else {
                     return .failure(UpdateError.cancelled)
                 }
                 handedOff = true
