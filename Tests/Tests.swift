@@ -10,6 +10,7 @@ struct Checks {
             checks += 1
         }
         await checkDefaultBrowser(check)
+        try await checkUpdater(check)
         try checkFavicons(check)
         try checkSpaceRemoval(check)
         checkSidebarReveal(check)

@@ -53,7 +53,7 @@ if [[ -z "${SDKROOT:-}" && -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.
 fi
 swiftc -sdk "$sdk" -target arm64-apple-macos14.0 -swift-version 5 -warnings-as-errors -O \
   -import-objc-header Sources/Bridge.h Sources/*.swift "$work/Bridge.o" "$wrapper" \
-  -lc++ -framework IOSurface -framework AppKit -o "$work/Nagi"
+  -lc++ -framework IOSurface -framework AppKit -framework Security -o "$work/Nagi"
 dest="${NAGI_OUT_DIR:-$PWD/dist}"
 mkdir -p "$dest"
 package=$(mktemp -d "$work/package.XXXXXX")
