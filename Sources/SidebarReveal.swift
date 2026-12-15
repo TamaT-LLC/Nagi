@@ -136,8 +136,15 @@ struct SidebarReveal: Equatable {
         }
     }
 
-    mutating func pointerExitedWindow() {
+    mutating func clearEdgeSuppression() {
         suppressedEdge = false
+    }
+
+    mutating func pointerExitedWindow(buttonsPressed: Bool = false) {
+        suppressedEdge = false
+        if draggingInSidebar && !buttonsPressed {
+            draggingInSidebar = false
+        }
         guard !docked, !menuTracking else { return }
         if !peeking {
             pendingTimer = .none

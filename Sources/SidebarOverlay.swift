@@ -91,6 +91,7 @@ final class BrowserHostView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        guard event.trackingArea === trackingArea else { return }
         onMouseExited?()
     }
 }
@@ -271,13 +272,20 @@ final class SidebarHoverController {
 
     private func handleMouseExited() {
         let bounds = currentBounds()
+        let buttonsPressed = NSEvent.pressedMouseButtons != 0
+        reveal.clearEdgeSuppression()
         if let point = currentPointer(), !bounds.isEmpty,
             point.x >= bounds.minX, point.x <= bounds.maxX,
             point.y >= bounds.minY, point.y <= bounds.maxY
         {
-            return
+            if let window {
+                reveal.setWindowActive(window.isKeyWindow && NSApp.isActive)
+            }
+            reveal.setBlocked(computeBlocked())
+            reveal.pointerMoved(to: point, in: bounds, buttonsPressed: buttonsPressed)
+        } else {
+            reveal.pointerExitedWindow(buttonsPressed: buttonsPressed)
         }
-        reveal.pointerExitedWindow()
         sync()
     }
 
@@ -293,10 +301,8 @@ final class SidebarHoverController {
                 reveal.setBlocked(computeBlocked())
                 let point = hostView.convert(event.locationInWindow, from: nil)
                 reveal.pointerMoved(to: point, in: bounds, buttonsPressed: buttonsPressed)
-            } else if event.type == .mouseMoved && reveal.peeking && !reveal.draggingInSidebar
-                && !reveal.menuTracking
-            {
-                reveal.pointerExitedWindow()
+            } else if event.type == .mouseMoved && !reveal.menuTracking {
+                reveal.pointerExitedWindow(buttonsPressed: buttonsPressed)
             }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             if event.window === window {

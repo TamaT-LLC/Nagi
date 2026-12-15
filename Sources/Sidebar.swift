@@ -26,8 +26,6 @@ struct IconButton: View {
 struct Sidebar: View {
     @ObservedObject var browser: Browser
     var floating = false
-    @State private var hidden = Set<String>()
-    @State private var expanded = Set<String>()
     @State private var height: CGFloat = 720
     private var current: Space { browser.space }
     private var theme: Palette { current.palette }
@@ -85,8 +83,7 @@ struct Sidebar: View {
                         if current.github { pulls }
                         let normal = current.tabs.filter(\.regular)
                         tabSection(normal.count)
-                            .sidebarItem(.tabHeading)
-                        if !hidden.contains("タブ") {
+                        if !browser.hiddenSidebarSections.contains("タブ") {
                             tabs(normal)
                             if normal.isEmpty {
                                 Text(current.tabs.isEmpty ? "開いているタブはありません" : "通常タブはありません").font(.system(size: 12))
@@ -122,15 +119,11 @@ struct Sidebar: View {
         )
         .foregroundStyle(.white.opacity(0.94))
         .environment(\.colorScheme, .dark)
-        .onChange(of: current.id) {
-            hidden.removeAll()
-            expanded.removeAll()
-        }
     }
 
     private func reveal(_ id: UUID?, with proxy: ScrollViewProxy) {
         guard let id, current.tabs.contains(where: { $0.id == id && $0.regular }) else { return }
-        hidden.remove("タブ")
+        browser.hiddenSidebarSections.remove("タブ")
         DispatchQueue.main.async { proxy.scrollTo(id) }
     }
 
@@ -140,11 +133,15 @@ struct Sidebar: View {
     }
 
     private func toggle(_ key: String) {
-        if hidden.contains(key) { hidden.remove(key) } else { hidden.insert(key) }
+        if browser.hiddenSidebarSections.contains(key) {
+            browser.hiddenSidebarSections.remove(key)
+        } else {
+            browser.hiddenSidebarSections.insert(key)
+        }
     }
 
     private func chevron(_ key: String) -> some View {
-        Image(systemName: hidden.contains(key) ? "chevron.right" : "chevron.down")
+        Image(systemName: browser.hiddenSidebarSections.contains(key) ? "chevron.right" : "chevron.down")
             .font(.system(size: 9, weight: .semibold)).frame(width: 12)
     }
 
@@ -161,11 +158,11 @@ struct Sidebar: View {
                     chevron("タブ")
                     Spacer(minLength: 0)
                 }.padding(.leading, 9).frame(height: 29).contentShape(Rectangle())
-            }.buttonStyle(.plain)
+            }.buttonStyle(.plain).sidebarItem(.tabHeading)
             IconButton("plus", "新しいタブ  ⌘T", size: 23) {
-                hidden.remove("タブ")
+                browser.hiddenSidebarSections.remove("タブ")
                 browser.newTab()
-            }
+            }.sidebarItem(.newTabButton)
         }
         .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.78))
         .padding(.trailing, 2).padding(.top, 9)
@@ -205,14 +202,14 @@ struct Sidebar: View {
 
     @ViewBuilder private func pullGroup(_ label: String, _ symbol: String, _ items: [Pull]) -> some View {
         section(label, symbol, items.count)
-        if !hidden.contains(label) {
+        if !browser.hiddenSidebarSections.contains(label) {
             if items.isEmpty && browser.githubError == nil {
                 Text(browser.fetching ? "読み込み中…" : "該当する PR はありません")
                     .foregroundStyle(.white.opacity(0.54)).font(.caption).padding(.leading, 10).padding(
                         .vertical, 5)
             }
             let limit = label == "自分の PR" ? 3 : 2
-            ForEach(items.prefix(expanded.contains(label) ? items.count : limit)) { pull in
+            ForEach(items.prefix(browser.expandedPullGroups.contains(label) ? items.count : limit)) { pull in
                 PullLine(
                     pull: pull, selected: current.selected != nil && current.matches(pull.url) == current.selected,
                     accent: theme.accent
@@ -228,8 +225,12 @@ struct Sidebar: View {
                 }
             }
             if items.count > limit {
-                Button(expanded.contains(label) ? "折りたたむ" : "ほか \(items.count-limit) 件を表示") {
-                    if expanded.contains(label) { expanded.remove(label) } else { expanded.insert(label) }
+                Button(browser.expandedPullGroups.contains(label) ? "折りたたむ" : "ほか \(items.count-limit) 件を表示") {
+                    if browser.expandedPullGroups.contains(label) {
+                        browser.expandedPullGroups.remove(label)
+                    } else {
+                        browser.expandedPullGroups.insert(label)
+                    }
                 }.font(.system(size: 11, weight: .medium)).buttonStyle(.plain).foregroundStyle(theme.accent)
                     .padding(.leading, 33).padding(.vertical, 4)
             }

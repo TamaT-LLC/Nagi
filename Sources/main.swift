@@ -131,6 +131,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 return nil
             }
             if event.keyCode == 53 && model.isSidebarPeeking {
+                if let field = keyWindow.firstResponder as? NSTextView, field.isFieldEditor {
+                    return event
+                }
                 model.dismissSidebarPeek()
                 return nil
             }

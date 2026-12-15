@@ -65,19 +65,23 @@ func checkSidebarReveal(_ check: (Bool, String) -> Void) {
     check(reveal.draggingInSidebar, "サイドバー内の左クリックでドラッグ保護を開始する")
     reveal.pointerMoved(to: CGPoint(x: 450, y: 500), in: bounds, buttonsPressed: true)
     check(reveal.peeking && reveal.pendingTimer == .none, "サイドバーからのドラッグ中は外に出ても閉じない")
-    reveal.pointerExitedWindow()
+    reveal.pointerExitedWindow(buttonsPressed: true)
     check(reveal.peeking && reveal.pendingTimer == .none, "ドラッグ中はウインドウ外でも閉じない")
     reveal.pointerUp(at: CGPoint(x: 450, y: 500), in: bounds)
     check(!reveal.draggingInSidebar && reveal.pendingTimer == .hide, "ドロップ後に外にいれば非表示タイマーを予約する")
     reveal.fireTimer()
     check(!reveal.peeking, "ドロップ後の非表示タイマーで閉じる")
 
-    // performDrag 等で mouseUp が届かなかった場合も、次のボタン非押下ムーブでドラッグ保護を解除する
+    // performDrag 等で mouseUp が届かなかった場合も、次のボタン非押下ムーブやウインドウ外退出でドラッグ保護を解除する
     reveal.pointerMoved(to: CGPoint(x: 2, y: 400), in: bounds, buttonsPressed: false)
     reveal.fireTimer()
     reveal.pointerDown(at: CGPoint(x: 50, y: 780), in: bounds, isPrimary: true)
     reveal.pointerMoved(to: CGPoint(x: 400, y: 780), in: bounds, buttonsPressed: false)
     check(!reveal.draggingInSidebar && reveal.pendingTimer == .hide, "ボタン非押下ムーブでドラッグ保護の取り残しを防ぐ")
+    reveal.pointerMoved(to: CGPoint(x: 50, y: 780), in: bounds, buttonsPressed: false)
+    reveal.pointerDown(at: CGPoint(x: 50, y: 780), in: bounds, isPrimary: true)
+    reveal.pointerExitedWindow(buttonsPressed: false)
+    check(!reveal.draggingInSidebar && reveal.pendingTimer == .hide, "ボタンを放してウインドウ外へ出た時は残留ドラッグを解除して閉じる")
 
     // 右クリックメニュー展開中はカーソルが外に出ても、非アクティブになっても閉じない
     reveal.pointerMoved(to: CGPoint(x: 100, y: 400), in: bounds, buttonsPressed: false)
@@ -119,6 +123,11 @@ func checkSidebarReveal(_ check: (Bool, String) -> Void) {
     reveal.fireTimer()
     reveal.dismissPeek(pointer: CGPoint(x: 2, y: 400), in: bounds)
     check(!reveal.peeking && reveal.suppressedEdge, "左端上での解除はエッジ抑制を立てる")
+    reveal.clearEdgeSuppression()
+    reveal.pointerMoved(to: CGPoint(x: 2, y: 400), in: bounds, buttonsPressed: false)
+    check(!reveal.suppressedEdge && reveal.pendingTimer == .show, "退出後に左端へ戻っていた場合もエッジ抑制を解除して再表示できる")
+    reveal.fireTimer()
+    reveal.dismissPeek(pointer: CGPoint(x: 2, y: 400), in: bounds)
     reveal.pointerExitedWindow()
     check(!reveal.suppressedEdge, "ウインドウ外へ出るとエッジ抑制が解除される")
 
@@ -132,4 +141,15 @@ func checkSidebarReveal(_ check: (Bool, String) -> Void) {
     reveal.setDocked(false)
     reveal.pointerMoved(to: .zero, in: .zero, buttonsPressed: false)
     check(reveal.pendingTimer == .none && !reveal.peeking, "空の矩形では反応しない")
+
+    // 新規タブ「＋」ボタンはピン留め解除のドロップ先から除外し、見出しと下の余白は許可する
+    let frames = [
+        SidebarFrame(item: .rail, rect: CGRect(x: 0, y: 0, width: 268, height: 700)),
+        SidebarFrame(item: .feed, rect: CGRect(x: 0, y: 200, width: 268, height: 420)),
+        SidebarFrame(item: .tabHeading, rect: CGRect(x: 10, y: 210, width: 220, height: 29)),
+        SidebarFrame(item: .newTabButton, rect: CGRect(x: 233, y: 213, width: 23, height: 23)),
+    ]
+    check(SidebarFrame.hit(CGPoint(x: 244, y: 224), in: frames) == nil, "新規タブの＋ボタンへのドロップはピン留め解除にしない")
+    check(SidebarFrame.hit(CGPoint(x: 60, y: 224), in: frames)?.item == .tabHeading, "タブ見出しへのドロップはピン留め解除を許可する")
+    check(SidebarFrame.hit(CGPoint(x: 100, y: 360), in: frames)?.item == .tabHeading, "タブ一覧の下の余白へのドロップは引き続き許可する")
 }

@@ -49,7 +49,15 @@ struct Download: Identifiable {
 @MainActor final class Browser: ObservableObject {
     let store: SessionStore
     let defaultBrowser = DefaultBrowser()
-    @Published private(set) var session: Session { didSet { scheduleSave() } }
+    @Published private(set) var session: Session {
+        didSet {
+            if session.current.id != oldValue.current.id {
+                hiddenSidebarSections.removeAll()
+                expandedPullGroups.removeAll()
+            }
+            scheduleSave()
+        }
+    }
     @Published private(set) var navigation: [UUID: NavigationState] = [:]
     @Published private(set) var feed = Feed()
     @Published private(set) var lastFetch: Date?
@@ -66,6 +74,8 @@ struct Download: Identifiable {
     }
     @Published private(set) var isSidebarPeeking = false
     @Published private(set) var animateSidebarTransition = true
+    @Published var hiddenSidebarSections = Set<String>()
+    @Published var expandedPullGroups = Set<String>()
     @Published var locationRequest = 0
     @Published var homeRequest = 0
     @Published private(set) var movedBookmark: (id: UUID, request: UUID)?
