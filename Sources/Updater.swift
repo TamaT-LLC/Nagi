@@ -514,8 +514,9 @@ final class StagingHandoff: @unchecked Sendable {
     func claim() -> FileLock? {
         lock.lock()
         defer { lock.unlock() }
-        guard case .delivered(_, let ownerLock) = state else { return nil }
+        guard case .delivered(let root, let ownerLock) = state else { return nil }
         state = .claimed
+        tracker?.remove(root)
         return ownerLock
     }
 
@@ -870,8 +871,6 @@ final class AppUpdater: ObservableObject {
                     if let root = stagingRoot, removed {
                         tracker.remove(root)
                     }
-                } else if let root = stagingRoot {
-                    tracker.remove(root)
                 }
                 cleanupGroup.leave()
             }
@@ -999,9 +998,7 @@ final class AppUpdater: ObservableObject {
                 cleanupGroup.enter()
                 Task.detached(priority: .utility) {
                     defer { cleanupGroup.leave() }
-                    if UpdateInstaller.detachAndRemoveUnownedStaging(root)
-                        || UpdateInstaller.isStagingInUse(root)
-                    {
+                    if UpdateInstaller.detachAndRemoveUnownedStaging(root) {
                         tracker.remove(root)
                     }
                 }
@@ -1061,9 +1058,11 @@ final class AppUpdater: ObservableObject {
     }
 
     nonisolated func pendingCleanupStagingRoots() -> [URL] {
-        var roots = inFlightStaging.all()
+        var roots = inFlightStaging.all().filter { CodeSignatureInspector.isRealDirectory($0) }
         for mounted in ActiveCleanupRegistry.shared.activeStagingRoots(in: storeDirectory) {
-            if !roots.contains(where: { $0.path == mounted.path }) {
+            if CodeSignatureInspector.isRealDirectory(mounted),
+                !roots.contains(where: { $0.path == mounted.path })
+            {
                 roots.append(mounted)
             }
         }

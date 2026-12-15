@@ -344,34 +344,44 @@ enum CodeSignatureInspector {
     }
 
     static func readRegularFile(at url: URL, maxBytes: Int) -> FileReadResult {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else {
-            if errno == ENOENT { return .notFound }
-            if errno == ELOOP { return .notRegularFile(FileIdentity.capture(at: url)) }
-            return .readFailed
-        }
-        defer { close(fd) }
-        var st = stat()
-        guard fstat(fd, &st) == 0 else { return .readFailed }
-        let identity = FileIdentity(st)
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return .notRegularFile(identity) }
-        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else { return .tooLarge(identity) }
-        var data = Data()
-        data.reserveCapacity(min(Int(st.st_size), maxBytes))
-        var buffer = [UInt8](repeating: 0, count: 16_384)
-        while true {
-            let count = read(fd, &buffer, buffer.count)
-            if count > 0 {
-                if data.count + count > maxBytes { return .tooLarge(identity) }
-                data.append(contentsOf: buffer[..<count])
-            } else if count == 0 {
-                return .success(data, identity)
-            } else if errno == EINTR {
-                continue
-            } else {
+        for attempt in 0..<2 {
+            let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            if fd < 0 {
+                if errno == ENOENT { return .notFound }
+                if errno == ELOOP {
+                    let identity = FileIdentity.capture(at: url)
+                    if attempt == 0, let identity, (identity.mode & S_IFMT) == S_IFREG {
+                        continue
+                    }
+                    let nonRegularIdentity = identity.flatMap { ($0.mode & S_IFMT) == S_IFREG ? nil : $0 }
+                    return .notRegularFile(nonRegularIdentity)
+                }
                 return .readFailed
             }
+            defer { close(fd) }
+            var st = stat()
+            guard fstat(fd, &st) == 0 else { return .readFailed }
+            let identity = FileIdentity(st)
+            guard (st.st_mode & S_IFMT) == S_IFREG else { return .notRegularFile(identity) }
+            guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else { return .tooLarge(identity) }
+            var data = Data()
+            data.reserveCapacity(min(Int(st.st_size), maxBytes))
+            var buffer = [UInt8](repeating: 0, count: 16_384)
+            while true {
+                let count = read(fd, &buffer, buffer.count)
+                if count > 0 {
+                    if data.count + count > maxBytes { return .tooLarge(identity) }
+                    data.append(contentsOf: buffer[..<count])
+                } else if count == 0 {
+                    return .success(data, identity)
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    return .readFailed
+                }
+            }
         }
+        return .readFailed
     }
 
     struct BundleInfo {
