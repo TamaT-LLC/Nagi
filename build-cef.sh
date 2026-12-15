@@ -128,4 +128,4 @@ python3 "$automate_script" "${args[@]}"
 
 echo "CEF のビルドが完了しました。"
 echo "次のコマンドで Nagi をビルドできます:"
-echo "  NAGI_CEF_DIR=\"$output\" ./build.sh"
+printf '  NAGI_ENGINE_LOCK= NAGI_CEF_DIR=%q %q\n' "$output" "$PWD/build.sh"
