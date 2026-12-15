@@ -327,19 +327,29 @@ struct Download: Identifiable {
         } catch { failure = "タブを保存できません。空き容量とアクセス権を確認してください。" }
     }
 
+    private func showActiveTransfer() {
+        guard let transfer = downloads.first(where: \.active),
+            let position = session.spaces.firstIndex(where: { $0.id == transfer.spaceID })
+        else { return }
+        switchSpace(position)
+        panel = .downloads
+        toast("ダウンロードの完了を待つか、キャンセルしてください")
+    }
+
     func shutdown(forUpdate: Bool = false) {
         guard !stopped, !busy else {
             if forUpdate { updater.cancelPendingRestart() }
             return
         }
+        if let blockedWindow = pageWindows.values.first(where: { $0.window.attachedSheet != nil }) {
+            if forUpdate { updater.cancelPendingRestart() }
+            blockedWindow.window.makeKeyAndOrderFront(nil)
+            toast("別ウインドウの確認を完了してからやり直してください")
+            return
+        }
         guard transferring.isEmpty else {
             if forUpdate { updater.cancelPendingRestart() }
-            guard let transfer = downloads.first(where: \.active),
-                let position = session.spaces.firstIndex(where: { $0.id == transfer.spaceID })
-            else { return }
-            switchSpace(position)
-            panel = .downloads
-            toast("ダウンロードの完了を待つか、キャンセルしてください")
+            showActiveTransfer()
             return
         }
         guard closing.isEmpty else {
@@ -356,12 +366,19 @@ struct Download: Identifiable {
         busy = true
         CloseBrowserTools { [weak self] allowed in
             guard let self else { return }
-            guard allowed else {
+            guard allowed, self.transferring.isEmpty else {
+                let hasTransfer = !self.transferring.isEmpty
                 self.cancelBatch()
+                if hasTransfer { self.showActiveTransfer() }
                 return
             }
             self.closeAll(Set(self.pages.keys)) { [weak self] in
                 guard let self else { return }
+                guard self.transferring.isEmpty else {
+                    self.cancelBatch()
+                    self.showActiveTransfer()
+                    return
+                }
                 self.session.current.select(self.space.selected, now: Date())
                 self.pendingSave?.cancel()
                 self.save()
@@ -392,6 +409,11 @@ struct Download: Identifiable {
     private func closeNext() {
         while let id = closeQueue.first {
             closeQueue.removeFirst()
+            if transferring.contains(id) {
+                cancelBatch()
+                showActiveTransfer()
+                return
+            }
             guard let page = pages[id] else { continue }
             waitingForClose = id
             page.requestClose(false)

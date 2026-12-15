@@ -444,6 +444,7 @@ enum UpdateNetwork {
         stagingRoot: URL,
         bundleURL: URL = Bundle.main.bundleURL,
         currentVersion: AppVersion,
+        cancelToken: CancelToken = CancelToken(),
         onProgress: @Sendable @escaping (Int64, Int64) -> Void,
         onVerifying: @Sendable @escaping () -> Void
     ) async throws -> PreparedUpdate {
@@ -462,14 +463,21 @@ enum UpdateNetwork {
             try? FileManager.default.removeItem(at: dmgURL)
             throw UpdateError.checksumMismatch
         }
-        let stagedApp = try await Task.detached(priority: .userInitiated) {
+        // DMG のマウント・展開と解除の所有権をワーカーに持たせ、キャンセル時も解除完了まで待機する。
+        let worker = Task.detached(priority: .userInitiated) {
             try UpdateInstaller.extractAndVerifyDMG(
                 dmgURL,
                 release: release,
                 expectedIdentity: expectedIdentity,
                 currentVersion: currentVersion,
-                stagingRoot: stagingRoot)
-        }.value
+                stagingRoot: stagingRoot,
+                cancelToken: cancelToken)
+        }
+        let stagedApp = try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            cancelToken.cancel()
+        }
         try Task.checkCancellation()
         return PreparedUpdate(release: release, stagedApp: stagedApp, stagingRoot: stagingRoot)
     }
@@ -527,9 +535,13 @@ final class AppUpdater: ObservableObject {
     private var notifiedVersion: AppVersion?
     private var operationID = UUID()
     private var activeTask: Task<Void, Never>?
+    private var activeWorker: Task<Result<PreparedUpdate, Error>, Never>?
+    private var activeCancelToken: CancelToken?
     private var activeStagingRoot: URL?
     private var preparedForInstall: PreparedUpdate?
+    private var preparedOwnerLock: FileLock?
     private var autoRestartWhenReady = false
+    private let workerCleanupGroup = DispatchGroup()
 
     init(
         storeDirectory: URL,
@@ -712,12 +724,22 @@ final class AppUpdater: ObservableObject {
             phase = .failed("アップデート用の一時フォルダを作成できませんでした。", release)
             return
         }
+        guard
+            let ownerLock = FileLock.acquireExclusiveNonBlocking(at: UpdateInstaller.ownerLockURL(in: stagingRoot))
+        else {
+            try? FileManager.default.removeItem(at: stagingRoot)
+            phase = .failed("アップデート用の一時フォルダを確保できませんでした。", release)
+            return
+        }
         let token = UUID()
+        let cancelToken = CancelToken()
         operationID = token
+        activeCancelToken = cancelToken
         activeStagingRoot = stagingRoot
         autoRestartWhenReady = true
         phase = .downloading(release, received: 0, total: release.dmgSize)
         let preparer = prepareUpdate
+        let cleanupGroup = workerCleanupGroup
         let reportProgress: @Sendable (Int64, Int64) -> Void = { [weak self] received, total in
             Task { @MainActor in
                 guard let self, self.operationID == token,
@@ -734,49 +756,83 @@ final class AppUpdater: ObservableObject {
                 self.phase = .verifying(release)
             }
         }
-        activeTask = Task { [weak self] in
+        // マウント解除と失敗・キャンセル時の一時領域削除を MainActor に依存しないワーカー側で完結させる。
+        cleanupGroup.enter()
+        let worker = Task.detached(priority: .userInitiated) { () -> Result<PreparedUpdate, Error> in
+            var keepOwnerLock = false
             defer {
-                if let self, self.operationID == token { self.activeTask = nil }
+                if !keepOwnerLock {
+                    try? FileManager.default.removeItem(at: stagingRoot)
+                    ownerLock.release()
+                }
+                cleanupGroup.leave()
             }
             do {
                 let prepared = try await preparer(release, stagingRoot, reportProgress, reportVerifying)
-                guard let self, self.operationID == token, !Task.isCancelled else {
+                if cancelToken.isCancelled || Task.isCancelled {
+                    return .failure(UpdateError.cancelled)
+                }
+                keepOwnerLock = true
+                return .success(prepared)
+            } catch {
+                return .failure(error)
+            }
+        }
+        activeWorker = worker
+        activeTask = Task { [weak self] in
+            defer {
+                if let self, self.operationID == token {
+                    self.activeTask = nil
+                    self.activeWorker = nil
+                    self.activeCancelToken = nil
+                }
+            }
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: {
+                cancelToken.cancel()
+                worker.cancel()
+            }
+            switch result {
+            case .success(let prepared):
+                guard let self, self.operationID == token, !cancelToken.isCancelled, !Task.isCancelled else {
                     try? FileManager.default.removeItem(at: stagingRoot)
+                    ownerLock.release()
                     return
                 }
+                self.preparedOwnerLock?.release()
+                self.preparedOwnerLock = ownerLock
                 self.activeStagingRoot = nil
                 self.preparedForInstall = prepared
                 self.installBlockedReason = nil
                 self.readyBannerDismissed = false
                 if self.autoRestartWhenReady {
                     self.autoRestartWhenReady = false
-                    self.phase = .installing(release)
-                    self.onReadyToRestart?()
+                    self.refreshEligibility()
+                    if self.eligibility.isEligible {
+                        self.phase = .installing(release)
+                        self.onReadyToRestart?()
+                    } else {
+                        self.installBlockedReason = self.eligibility.reason ?? "自動アップデートできません。"
+                        self.phase = .readyToInstall(prepared)
+                        self.onUpdateReadyForManualRestart?(release)
+                    }
                 } else {
                     self.phase = .readyToInstall(prepared)
                     self.onUpdateReadyForManualRestart?(release)
                 }
-            } catch let error as UpdateError where error == .cancelled {
-                try? FileManager.default.removeItem(at: stagingRoot)
+            case .failure(let error):
                 guard let self, self.operationID == token else { return }
                 self.activeStagingRoot = nil
                 self.autoRestartWhenReady = false
-                self.phase = .available(release)
-            } catch is CancellationError {
-                try? FileManager.default.removeItem(at: stagingRoot)
-                guard let self, self.operationID == token else { return }
-                self.activeStagingRoot = nil
-                self.autoRestartWhenReady = false
-                self.phase = .available(release)
-            } catch {
-                try? FileManager.default.removeItem(at: stagingRoot)
-                guard let self, self.operationID == token else { return }
-                self.activeStagingRoot = nil
-                self.autoRestartWhenReady = false
-                let message =
-                    (error as? LocalizedError)?.errorDescription
-                    ?? "アップデートを準備できませんでした。"
-                self.phase = .failed(message, release)
+                if (error as? UpdateError) == .cancelled || error is CancellationError {
+                    self.phase = .available(release)
+                } else {
+                    let message =
+                        (error as? LocalizedError)?.errorDescription
+                        ?? "アップデートを準備できませんでした。"
+                    self.phase = .failed(message, release)
+                }
             }
         }
     }
@@ -785,18 +841,21 @@ final class AppUpdater: ObservableObject {
         guard case .downloading(let release, _, _) = phase else { return }
         operationID = UUID()
         autoRestartWhenReady = false
+        activeCancelToken?.cancel()
+        activeCancelToken = nil
+        activeWorker?.cancel()
+        activeWorker = nil
         activeTask?.cancel()
         activeTask = nil
-        if let root = activeStagingRoot {
-            try? FileManager.default.removeItem(at: root)
-            activeStagingRoot = nil
-        }
+        activeStagingRoot = nil
         phase = .available(release)
     }
 
     func discardPreparedUpdate() {
         if case .readyToInstall(let prepared) = phase {
             try? FileManager.default.removeItem(at: prepared.stagingRoot)
+            preparedOwnerLock?.release()
+            preparedOwnerLock = nil
             preparedForInstall = nil
             installBlockedReason = nil
             readyBannerDismissed = false
@@ -814,16 +873,22 @@ final class AppUpdater: ObservableObject {
     func consumePendingInstall() -> PreparedUpdate? {
         guard case .installing = phase, let prepared = preparedForInstall else { return nil }
         preparedForInstall = nil
+        // preparedOwnerLock はヘルパーへ引き渡して親プロセスが終了するまで保持し続ける。
         return prepared
     }
 
     func stop() {
         operationID = UUID()
+        activeCancelToken?.cancel()
+        activeCancelToken = nil
+        activeWorker?.cancel()
+        activeWorker = nil
         activeTask?.cancel()
         activeTask = nil
-        if let root = activeStagingRoot {
-            try? FileManager.default.removeItem(at: root)
-            activeStagingRoot = nil
-        }
+        activeStagingRoot = nil
+    }
+
+    nonisolated func waitForBackgroundCleanup(timeout: TimeInterval = 15) {
+        _ = workerCleanupGroup.wait(timeout: .now() + timeout)
     }
 }

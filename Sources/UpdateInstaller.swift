@@ -330,7 +330,7 @@ enum CodeSignatureInspector {
     static func defaultNotarizationCheck(at appURL: URL) -> Bool {
         let result = ProcessRunner.run(
             executable: "/usr/bin/syspolicy_check",
-            arguments: ["distribution", "--json", appURL.path],
+            arguments: ["distribution", appURL.path, "--json"],
             timeout: 60)
         return result.exitCode == 0 && parseSyspolicyDistributionOutput(result.stdout)
     }
@@ -394,6 +394,58 @@ enum CodeSignatureInspector {
     }
 }
 
+final class DataBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Data()
+
+    func set(_ data: Data) {
+        lock.lock()
+        value = data
+        lock.unlock()
+    }
+
+    func get() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+final class CancelToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var activeProcess: Process?
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func attach(_ process: Process) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { return false }
+        activeProcess = process
+        return true
+    }
+
+    func detach(_ process: Process) {
+        lock.lock()
+        if activeProcess === process { activeProcess = nil }
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let current = activeProcess
+        activeProcess = nil
+        lock.unlock()
+        if let current, current.isRunning { current.terminate() }
+    }
+}
+
 enum ProcessRunner {
     struct Output {
         let exitCode: Int32
@@ -401,7 +453,12 @@ enum ProcessRunner {
         let stderr: Data
     }
 
-    static func run(executable: String, arguments: [String], timeout: TimeInterval) -> Output {
+    static func run(
+        executable: String, arguments: [String], timeout: TimeInterval, cancelToken: CancelToken? = nil
+    ) -> Output {
+        if cancelToken?.isCancelled == true {
+            return Output(exitCode: -1, stdout: Data(), stderr: Data())
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -412,25 +469,32 @@ enum ProcessRunner {
         process.standardOutput = outPipe
         process.standardError = errPipe
         process.standardInput = FileHandle.nullDevice
+        if let cancelToken, !cancelToken.attach(process) {
+            return Output(exitCode: -1, stdout: Data(), stderr: Data())
+        }
+        defer { cancelToken?.detach(process) }
         do { try process.run() } catch { return Output(exitCode: -1, stdout: Data(), stderr: Data()) }
+        if cancelToken?.isCancelled == true, process.isRunning {
+            process.terminate()
+        }
         let watchdog = DispatchWorkItem { if process.isRunning { process.terminate() } }
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
         defer { watchdog.cancel() }
         // 大量出力時のパイプデッドロックを防ぐため stderr を並行で読み切る。
-        var errData = Data()
+        let stderrBox = DataBox()
         let group = DispatchGroup()
         group.enter()
         DispatchQueue.global().async {
-            errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            stderrBox.set(errPipe.fileHandleForReading.readDataToEndOfFile())
             group.leave()
         }
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
         group.wait()
         process.waitUntilExit()
         guard process.terminationReason == .exit else {
-            return Output(exitCode: -1, stdout: outData, stderr: errData)
+            return Output(exitCode: -1, stdout: outData, stderr: stderrBox.get())
         }
-        return Output(exitCode: process.terminationStatus, stdout: outData, stderr: errData)
+        return Output(exitCode: process.terminationStatus, stdout: outData, stderr: stderrBox.get())
     }
 }
 
@@ -453,7 +517,8 @@ struct PreparedUpdate: Equatable, Sendable {
     let stagingRoot: URL
 }
 
-final class FileLock {
+final class FileLock: @unchecked Sendable {
+    private let lock = NSLock()
     private var fd: Int32
 
     private init(fd: Int32) {
@@ -473,9 +538,11 @@ final class FileLock {
     }
 
     func release() {
-        guard fd >= 0 else { return }
-        close(fd)
+        lock.lock()
+        let current = fd
         fd = -1
+        lock.unlock()
+        if current >= 0 { close(current) }
     }
 
     deinit {
@@ -528,24 +595,56 @@ enum UpdateInstaller {
         updatesDirectory(in: storeDirectory).appendingPathComponent(".install.lock")
     }
 
-    static func stagingLockURL(in stagingRoot: URL) -> URL {
-        stagingRoot.appendingPathComponent(".in-use.lock")
+    static func ownerLockURL(in stagingRoot: URL) -> URL {
+        stagingRoot.appendingPathComponent(".owner.lock")
     }
 
-    static func isStagingInUse(_ stagingRoot: URL) -> Bool {
-        let lockURL = stagingLockURL(in: stagingRoot)
+    static func helperLockURL(in stagingRoot: URL) -> URL {
+        stagingRoot.appendingPathComponent(".helper.lock")
+    }
+
+    private static func isLockFileHeld(at lockURL: URL) -> Bool {
         guard FileManager.default.fileExists(atPath: lockURL.path) else { return false }
         let fd = open(lockURL.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return true }
         defer { close(fd) }
-        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
-            return false
-        }
-        return true
+        return flock(fd, LOCK_EX | LOCK_NB) != 0
+    }
+
+    static func isStagingInUse(_ stagingRoot: URL) -> Bool {
+        isLockFileHeld(at: ownerLockURL(in: stagingRoot))
+            || isLockFileHeld(at: helperLockURL(in: stagingRoot))
     }
 
     static func lastFailureURL(in storeDirectory: URL) -> URL {
         updatesDirectory(in: storeDirectory).appendingPathComponent("last-install-error.txt")
+    }
+
+    static func pendingLinksURL(in storeDirectory: URL) -> URL {
+        updatesDirectory(in: storeDirectory).appendingPathComponent("pending-links.json")
+    }
+
+    static func savePendingLinks(_ urls: [URL], in storeDirectory: URL) {
+        let strings = urls.compactMap { Address.web($0.absoluteString)?.absoluteString }
+        guard !strings.isEmpty else { return }
+        guard (try? prepareUpdatesRoot(in: storeDirectory)) != nil else { return }
+        let file = pendingLinksURL(in: storeDirectory)
+        if FileManager.default.fileExists(atPath: file.path) {
+            guard CodeSignatureInspector.isRealRegularFile(file) else { return }
+        }
+        guard let data = try? JSONEncoder().encode(strings) else { return }
+        try? data.write(to: file, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    }
+
+    static func consumePendingLinks(in storeDirectory: URL) -> [URL] {
+        let file = pendingLinksURL(in: storeDirectory)
+        guard CodeSignatureInspector.isRealRegularFile(file) else { return [] }
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let data = try? Data(contentsOf: file), data.count <= 262_144,
+            let strings = try? JSONDecoder().decode([String].self, from: data)
+        else { return [] }
+        return strings.compactMap { Address.web($0) }
     }
 
     static func prepareUpdatesRoot(in storeDirectory: URL) throws -> URL {
@@ -610,8 +709,10 @@ enum UpdateInstaller {
         release: AppRelease,
         expectedIdentity: CodeSignatureInspector.Identity,
         currentVersion: AppVersion,
-        stagingRoot: URL
+        stagingRoot: URL,
+        cancelToken: CancelToken? = nil
     ) throws -> URL {
+        if cancelToken?.isCancelled == true { throw UpdateError.cancelled }
         let fm = FileManager.default
         let mountPoint = stagingRoot.appendingPathComponent("mount", isDirectory: true)
         try fm.createDirectory(
@@ -622,9 +723,16 @@ enum UpdateInstaller {
                 "attach", dmgURL.path, "-nobrowse", "-readonly", "-noautoopen",
                 "-mountpoint", mountPoint.path,
             ],
-            timeout: 60)
+            timeout: 60,
+            cancelToken: cancelToken)
         guard attach.exitCode == 0 else {
+            // キャンセルで attach が中断された直後にマウントが成立している可能性に備えて念のため解除を試みる。
+            _ = ProcessRunner.run(
+                executable: "/usr/bin/hdiutil",
+                arguments: ["detach", mountPoint.path, "-force"],
+                timeout: 15)
             try? fm.removeItem(at: mountPoint)
+            if cancelToken?.isCancelled == true { throw UpdateError.cancelled }
             throw UpdateError.invalidArchive
         }
         let stagedApp = stagingRoot.appendingPathComponent("Nagi.app", isDirectory: true)
@@ -642,6 +750,7 @@ enum UpdateInstaller {
                 }
                 try? fm.removeItem(at: mountPoint)
             }
+            if cancelToken?.isCancelled == true { throw UpdateError.cancelled }
             let mountedApp = mountPoint.appendingPathComponent("Nagi.app", isDirectory: true)
             guard CodeSignatureInspector.isRealDirectory(mountedApp) else {
                 throw UpdateError.invalidArchive
@@ -649,22 +758,42 @@ enum UpdateInstaller {
             let copy = ProcessRunner.run(
                 executable: "/usr/bin/ditto",
                 arguments: [mountedApp.path, stagedApp.path],
-                timeout: 120)
+                timeout: 120,
+                cancelToken: cancelToken)
+            if cancelToken?.isCancelled == true { throw UpdateError.cancelled }
             guard copy.exitCode == 0 else { throw UpdateError.invalidArchive }
         } catch {
             try? fm.removeItem(at: stagedApp)
             throw error
         }
         try? fm.removeItem(at: dmgURL)
+        if cancelToken?.isCancelled == true {
+            try? fm.removeItem(at: stagedApp)
+            throw UpdateError.cancelled
+        }
         do {
             try CodeSignatureInspector.verifyCandidateApp(
                 at: stagedApp,
                 matching: expectedIdentity,
                 expectedVersion: release.version,
-                currentVersion: currentVersion)
+                currentVersion: currentVersion,
+                notarizationCheck: { appURL in
+                    let result = ProcessRunner.run(
+                        executable: "/usr/bin/syspolicy_check",
+                        arguments: ["distribution", appURL.path, "--json"],
+                        timeout: 60,
+                        cancelToken: cancelToken)
+                    return result.exitCode == 0
+                        && CodeSignatureInspector.parseSyspolicyDistributionOutput(result.stdout)
+                })
         } catch {
             try? fm.removeItem(at: stagedApp)
+            if cancelToken?.isCancelled == true { throw UpdateError.cancelled }
             throw error
+        }
+        if cancelToken?.isCancelled == true {
+            try? fm.removeItem(at: stagedApp)
+            throw UpdateError.cancelled
         }
         QuarantineCleaner.remove(from: stagedApp)
         return stagedApp
@@ -704,21 +833,7 @@ enum UpdateInstaller {
         // ヘルパーがステージング領域の排他リースを取得したことを親の終了前に確認する。
         let reader = readyPipe.fileHandleForReading
         let semaphore = DispatchSemaphore(value: 0)
-        final class AckBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var data = Data()
-            func set(_ value: Data) {
-                lock.lock()
-                data = value
-                lock.unlock()
-            }
-            func get() -> Data {
-                lock.lock()
-                defer { lock.unlock() }
-                return data
-            }
-        }
-        let ackBox = AckBox()
+        let ackBox = DataBox()
         DispatchQueue.global().async {
             defer {
                 try? reader.close()
@@ -773,11 +888,11 @@ enum UpdateInstaller {
             errorFile.deletingLastPathComponent().lastPathComponent == "Updates"
         else { return 2 }
 
-        guard let stagingLock = FileLock.acquireExclusiveNonBlocking(at: stagingLockURL(in: stagingRoot)) else {
+        guard let helperLock = FileLock.acquireExclusiveNonBlocking(at: helperLockURL(in: stagingRoot)) else {
             recordFailure("アップデート用の一時領域を確保できなかったため中止しました。", to: errorFile)
             return 1
         }
-        defer { stagingLock.release() }
+        defer { helperLock.release() }
         signalHelperReady()
 
         switch waitForProcessExit(pid: parentPID, timeout: 30) {
@@ -881,10 +996,15 @@ enum UpdateInstaller {
         }
         let token = UUID().uuidString
         let incoming = parentDir.appendingPathComponent(".Nagi.update-\(token).app", isDirectory: true)
+        let expectedCandidate: TargetSnapshot
         do {
             try copyBundle(stagedApp, incoming)
             try verifyIncoming(incoming, targetApp, expectedVersion)
             QuarantineCleaner.remove(from: incoming)
+            guard let candidateSnapshot = TargetSnapshot.capture(at: incoming) else {
+                throw UpdateError.invalidArchive
+            }
+            expectedCandidate = candidateSnapshot
         } catch {
             try? fm.removeItem(at: incoming)
             throw error
@@ -894,30 +1014,42 @@ enum UpdateInstaller {
             try? fm.removeItem(at: incoming)
             throw ReplaceFailure(message: "新しいアプリと現在のアプリを置き換えられませんでした。", oldAppAvailable: true)
         }
-        // 交換直後に、実際に取り出された対象が検証前と同一か確認する。
-        // 外部処理で別版へ置き換わっていた場合は即座に元へ戻し、上書き・削除を防ぐ。
-        guard TargetSnapshot.capture(at: incoming) == expectedTarget else {
-            if swapBundles(incoming, targetApp) {
-                try? fm.removeItem(at: incoming)
-                throw ReplaceFailure(
-                    message: "更新前に対象のアプリが変更されたため、アップデートを中止しました。",
-                    oldAppAvailable: true)
+
+        // targetApp が自分で配置した新版 (expectedCandidate) のままである場合のみ戻して新版を削除する。
+        // 外部処理が別版を配置していた場合は上書きも削除もせず、復旧情報を残す。
+        func safeRollback(
+            restoredMessage: String,
+            changedExternallyMessage: String,
+            failedMessage: String
+        ) -> ReplaceFailure {
+            guard TargetSnapshot.capture(at: targetApp) == expectedCandidate else {
+                return ReplaceFailure(message: changedExternallyMessage, oldAppAvailable: false)
             }
-            throw ReplaceFailure(
-                message: "更新前に対象のアプリが変更され、元の状態への復元にも失敗しました。",
-                oldAppAvailable: false)
+            guard swapBundles(incoming, targetApp) else {
+                return ReplaceFailure(message: failedMessage, oldAppAvailable: false)
+            }
+            if TargetSnapshot.capture(at: incoming) == expectedCandidate {
+                try? fm.removeItem(at: incoming)
+                return ReplaceFailure(message: restoredMessage, oldAppAvailable: true)
+            }
+            // 交換の瞬間に別版が入り込んだ場合は削除せず、元の配置へ戻す試みだけ行う。
+            _ = swapBundles(incoming, targetApp)
+            return ReplaceFailure(message: changedExternallyMessage, oldAppAvailable: false)
+        }
+
+        // 交換直後に、実際に取り出された対象が検証前と同一か確認する。
+        guard TargetSnapshot.capture(at: incoming) == expectedTarget else {
+            throw safeRollback(
+                restoredMessage: "更新前に対象のアプリが変更されたため、アップデートを中止しました。",
+                changedExternallyMessage: "更新中に別の処理がアプリを変更したため、上書きせずに中止しました。",
+                failedMessage: "更新前に対象のアプリが変更され、元の状態への復元にも失敗しました。")
         }
         // 交換後、incoming が旧版になる。新版の起動依頼が成功してから旧版を削除する。
         guard relaunch(targetApp) else {
-            if swapBundles(incoming, targetApp) {
-                try? fm.removeItem(at: incoming)
-                throw ReplaceFailure(
-                    message: "新しい Nagi を起動できなかったため、元のバージョンに戻しました。",
-                    oldAppAvailable: true)
-            }
-            throw ReplaceFailure(
-                message: "新しい Nagi を起動できず、元のバージョンへの自動復元にも失敗しました。",
-                oldAppAvailable: false)
+            throw safeRollback(
+                restoredMessage: "新しい Nagi を起動できなかったため、元のバージョンに戻しました。",
+                changedExternallyMessage: "新しい Nagi を起動できませんでしたが、別の処理がアプリを変更していたため現在のアプリを保持しました。",
+                failedMessage: "新しい Nagi を起動できず、元のバージョンへの自動復元にも失敗しました。")
         }
         try? fm.removeItem(at: incoming)
         if stagingRoot.lastPathComponent.hasPrefix("staging-"),

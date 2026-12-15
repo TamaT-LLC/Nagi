@@ -83,6 +83,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         let complete = store.retryRemovals()
         model.begin()
         if !complete { model.toast("ゴミ箱に移せなかったスペースがあります。終了時に再試行します") }
+        let carriedLinks = UpdateInstaller.consumePendingLinks(in: store.directory)
+        if !carriedLinks.isEmpty { pendingLinks.insert(contentsOf: carriedLinks, at: 0) }
         openPendingLinks()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake),
@@ -160,8 +162,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     func windowDidEndSheet(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
             self?.browser?.continueSpaceRemoval()
-            self?.browser?.continueUpdateRestart()
             self?.openPendingLinks()
+            self?.browser?.continueUpdateRestart()
         }
     }
 
@@ -178,10 +180,62 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         browser?.makeDefaultBrowser()
     }
 
+    @objc private func showAbout(_ sender: NSMenuItem) {
+        openAppPanel(checkUpdate: false, checkEngine: false)
+    }
+
+    @objc private func checkForUpdates(_ sender: NSMenuItem) {
+        openAppPanel(checkUpdate: true, checkEngine: false)
+    }
+
+    @objc private func checkEngineUpdates(_ sender: NSMenuItem) {
+        openAppPanel(checkUpdate: false, checkEngine: true)
+    }
+
+    private func openAppPanel(checkUpdate: Bool, checkEngine: Bool) {
+        guard let browser, !browser.busy else { return }
+        if window?.attachedSheet != nil {
+            guard case .about = browser.panel else { return }
+        }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        if case .about = browser.panel {
+            // すでに About が開いているときはそのまま更新確認を実行する。
+        } else {
+            browser.panel = .about
+        }
+        if checkUpdate { browser.checkAppUpdate(manual: true) }
+        if checkEngine { browser.checkEngine(manual: true) }
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        guard menuItem.action == #selector(makeDefaultBrowser(_:)), let browser else { return true }
-        menuItem.title = browser.defaultBrowser.menuTitle
-        return browser.defaultBrowser.canRequest && !browser.busy && browser.panel == nil
+        guard let browser else { return true }
+        if menuItem.action == #selector(makeDefaultBrowser(_:)) {
+            menuItem.title = browser.defaultBrowser.menuTitle
+            return browser.defaultBrowser.canRequest && !browser.busy && browser.panel == nil
+        }
+        if menuItem.action == #selector(showAbout(_:))
+            || menuItem.action == #selector(checkForUpdates(_:))
+            || menuItem.action == #selector(checkEngineUpdates(_:))
+        {
+            if browser.busy { return false }
+            if window?.attachedSheet != nil {
+                if case .about = browser.panel { return true }
+                return false
+            }
+            return true
+        }
+        return true
+    }
+
+    func consumeRemainingLinks() -> [URL] {
+        let urls = pendingLinks
+        pendingLinks.removeAll()
+        return urls
+    }
+
+    func waitForUpdaterCleanup() {
+        browser?.updater.waitForBackgroundCleanup(timeout: 15)
     }
 
     private func menu(_ b: Browser) {
@@ -204,16 +258,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             actions.append(action)
         }
         let app = group("Nagi")
-        add(app, "Nagi について", "") { b.panel = .about }
-        add(app, "アップデートを確認…", "") {
-            b.panel = .about
-            b.checkAppUpdate(manual: true)
-        }
+        app.addItem(withTitle: "Nagi について", action: #selector(showAbout(_:)), keyEquivalent: "").target = self
+        app.addItem(withTitle: "アップデートを確認…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+            .target = self
         if b.isDevelopmentBuild {
-            add(app, "Chromium の更新を確認…", "") {
-                b.panel = .about
-                b.checkEngine(manual: true)
-            }
+            app.addItem(
+                withTitle: "Chromium の更新を確認…", action: #selector(checkEngineUpdates(_:)), keyEquivalent: ""
+            ).target = self
         }
         app.addItem(
             withTitle: b.defaultBrowser.menuTitle, action: #selector(makeDefaultBrowser(_:)), keyEquivalent: ""
@@ -366,7 +417,12 @@ MainActor.assumeIsolated {
         RunChromium()
         // RunChromium が戻るまで Chromium は各プロファイルへ書き込むことがある。
         _ = store.retryRemovals()
+        controller.waitForUpdaterCleanup()
         if let prepared = controller.pendingUpdate {
+            let remainingLinks = controller.consumeRemainingLinks()
+            if !remainingLinks.isEmpty {
+                UpdateInstaller.savePendingLinks(remainingLinks, in: store.directory)
+            }
             if !UpdateInstaller.launchHelper(prepared: prepared, storeDirectory: store.directory) {
                 let message = "アップデート用のプロセスを起動できませんでした。"
                 UpdateInstaller.recordFailure(
