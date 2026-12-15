@@ -1,17 +1,36 @@
 #!/bin/bash
 set -euo pipefail
+caller_dir="$PWD"
 cd "$(dirname "$0")"
 ./check-privacy.sh Resources/Info.plist
 [[ "$(uname -sm)" == "Darwin arm64" ]] || { echo 'Apple Silicon の Mac が必要です。'; exit 1; }
 work="${NAGI_BUILD_DIR:-$PWD/.build}"
 mkdir -p "$work"
 work="$(cd "$work" && pwd)"
-cef="$work/cef"
 build="$work/build"
-lock="${NAGI_ENGINE_LOCK:-Engine.lock}"
-version=$(sed -n '1p' "$lock")
-digest=$(sed -n '2p' "$lock")
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]+\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]] || { echo "Engine.lock を確認してください。"; exit 1; }
+custom_cef="${NAGI_CEF_DIR:-}"
+if [[ -n "$custom_cef" ]]; then
+  if [[ "$custom_cef" != /* ]]; then custom_cef="$caller_dir/$custom_cef"; fi
+  [[ -d "$custom_cef" ]] || { echo "NAGI_CEF_DIR が見つかりません: $custom_cef"; exit 1; }
+  cef="$(cd "$custom_cef" && pwd -P)"
+  for required in \
+    "$cef/include/cef_version.h" \
+    "$cef/CMakeLists.txt" \
+    "$cef/Release/Chromium Embedded Framework.framework" \
+    "$cef/tests/cefsimple/process_helper_mac.cc" \
+    "$cef/LICENSE.txt" \
+    "$cef/CREDITS.html"; do
+    [[ -e "$required" ]] || { echo "NAGI_CEF_DIR に CEF 標準配布の必要なファイルが揃っていません: $required"; exit 1; }
+  done
+  version="$(sed -n 's/^#define CEF_VERSION "\([^"]*\)"$/\1/p' "$cef/include/cef_version.h" | head -n 1)"
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]+\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "NAGI_CEF_DIR の CEF_VERSION を読み取れません。"; exit 1; }
+else
+  cef="$work/cef"
+  lock="${NAGI_ENGINE_LOCK:-Engine.lock}"
+  version=$(sed -n '1p' "$lock")
+  digest=$(sed -n '2p' "$lock")
+  [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\+g[0-9a-f]+\+chromium-[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$digest" =~ ^[a-f0-9]{64}$ ]] || { echo "Engine.lock を確認してください。"; exit 1; }
+fi
 identity="${NAGI_SIGN_IDENTITY:--}"
 identifier=$(plutil -extract CFBundleIdentifier raw Resources/Info.plist)
 app_version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
@@ -23,7 +42,7 @@ sign() {
     codesign --force --sign "$identity" --options runtime --timestamp "$@"
   fi
 }
-if [[ ! -f "$cef/include/cef_version.h" ]] || ! grep -Fq "CEF_VERSION \"$version\"" "$cef/include/cef_version.h"; then
+if [[ -z "$custom_cef" ]] && { [[ ! -f "$cef/include/cef_version.h" ]] || ! grep -Fq "CEF_VERSION \"$version\"" "$cef/include/cef_version.h"; }; then
   url="https://cef-builds.spotifycdn.com/cef_binary_${version//+/%2B}_macosarm64.tar.bz2"
   if [[ ! -e "$work/cef.tar.bz2" ]] || ! echo "$digest  $work/cef.tar.bz2" | shasum -a 256 -c - >/dev/null; then
     curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 "$url" -o "$work/cef.tar.bz2"
@@ -34,6 +53,13 @@ if [[ ! -f "$cef/include/cef_version.h" ]] || ! grep -Fq "CEF_VERSION \"$version
   if [[ -e "$cef" ]]; then mv "$cef" "$work/cef-old-$(date +%s)"; fi
   mv "$unpack" "$cef"
 fi
+cef="$(cd "$cef" && pwd -P)"
+if [[ -f "$build/CMakeCache.txt" ]]; then
+  cached_source="$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$build/CMakeCache.txt" | head -n 1)"
+  if [[ "$cached_source" != "$cef" ]]; then
+    rm -rf "$build" "$work/Helper" "$work/Bridge.o"
+  fi
+fi
 # CEF の診断文字列にビルドしたユーザーのホームディレクトリを埋め込まない。
 cef_map="-ffile-prefix-map=$cef=cef"
 cmake -S "$cef" -B "$build" -DPROJECT_ARCH=arm64 -DCMAKE_BUILD_TYPE=Release \
@@ -41,7 +67,7 @@ cmake -S "$cef" -B "$build" -DPROJECT_ARCH=arm64 -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$build" --target libcef_dll_wrapper --parallel 8 > "$work/compile.log" 2>&1 || { tail -60 "$work/compile.log"; exit 1; }
 wrapper="$build/libcef_dll_wrapper/libcef_dll_wrapper.a"
 flags=("$cef_map" -std=c++20 -arch arm64 -mmacosx-version-min=14.0 -DNDEBUG -DCEF_USE_SANDBOX -I"$cef" -fno-rtti -fno-exceptions -Wall -Werror)
-if [[ ! -e "$work/Helper" || "$wrapper" -nt "$work/Helper" ]]; then
+if [[ ! -e "$work/Helper" || "$wrapper" -nt "$work/Helper" || "$cef/tests/cefsimple/process_helper_mac.cc" -nt "$work/Helper" ]]; then
   clang++ "${flags[@]}" "$cef/tests/cefsimple/process_helper_mac.cc" "$wrapper" \
     -framework AppKit -framework IOSurface -o "$work/Helper"
 fi
