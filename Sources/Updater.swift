@@ -689,9 +689,18 @@ final class AppUpdater: ObservableObject {
         return nil
     }
 
+    private func scheduleOldStagingCleanup(keeping active: URL? = nil) {
+        let store = storeDirectory
+        let cleanupGroup = workerCleanupGroup
+        cleanupGroup.enter()
+        Task.detached(priority: .utility) {
+            defer { cleanupGroup.leave() }
+            UpdateInstaller.cleanupOldStaging(in: store, keeping: active)
+        }
+    }
+
     func begin() {
-        UpdateInstaller.cleanupOldStaging(
-            in: storeDirectory, keeping: activeStagingRoot ?? preparedForInstall?.stagingRoot)
+        scheduleOldStagingCleanup(keeping: activeStagingRoot ?? preparedForInstall?.stagingRoot)
         if let failure = UpdateInstaller.consumeLastFailure(in: storeDirectory) {
             previousInstallError = failure
         }
@@ -803,7 +812,6 @@ final class AppUpdater: ObservableObject {
         }
         installBlockedReason = nil
         readyBannerDismissed = false
-        UpdateInstaller.cleanupOldStaging(in: storeDirectory)
         let stagingRoot: URL
         let ownerLock: FileLock
         do {
@@ -817,6 +825,7 @@ final class AppUpdater: ObservableObject {
             phase = .failed(reason, release)
             return
         }
+        scheduleOldStagingCleanup(keeping: stagingRoot)
         let token = UUID()
         let cancelToken = CancelToken()
         let cleanupGroup = workerCleanupGroup
@@ -953,9 +962,9 @@ final class AppUpdater: ObservableObject {
 
     func discardPreparedUpdate() {
         if case .readyToInstall(let prepared) = phase {
-            try? FileManager.default.removeItem(at: prepared.stagingRoot)
             preparedOwnerLock?.release()
             preparedOwnerLock = nil
+            _ = UpdateInstaller.detachAndRemoveUnownedStaging(prepared.stagingRoot)
             preparedForInstall = nil
             installBlockedReason = nil
             readyBannerDismissed = false
@@ -964,9 +973,10 @@ final class AppUpdater: ObservableObject {
     }
 
     func discardAbortedInstall(_ prepared: PreparedUpdate) {
-        try? FileManager.default.removeItem(at: prepared.stagingRoot)
         preparedOwnerLock?.release()
         preparedOwnerLock = nil
+        // ヘルパーがすでに .helper.lock を保持している場合は削除せず、ヘルパー終了後や次回起動時の掃除に委ねる。
+        _ = UpdateInstaller.detachAndRemoveUnownedStaging(prepared.stagingRoot)
     }
 
     func cancelPendingRestart() {

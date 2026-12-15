@@ -331,8 +331,11 @@ struct Download: Identifiable {
         } catch { failure = "タブを保存できません。空き容量とアクセス権を確認してください。" }
     }
 
-    private func showActiveTransfer() {
-        guard let transfer = downloads.first(where: \.active),
+    private func showActiveTransfer(for tabID: UUID? = nil) {
+        let transfer =
+            tabID.flatMap { id in downloads.first(where: { $0.active && $0.tabID == id }) }
+            ?? downloads.first(where: \.active)
+        guard let transfer,
             let position = session.spaces.firstIndex(where: { $0.id == transfer.spaceID })
         else { return }
         switchSpace(position)
@@ -341,6 +344,14 @@ struct Download: Identifiable {
     }
 
     private func showTransferBlocked(interrupted: Set<UUID>) {
+        if let download = downloads.first(where: { interrupted.contains($0.tabID) }),
+            let position = session.spaces.firstIndex(where: { $0.id == download.spaceID })
+        {
+            switchSpace(position)
+            panel = .downloads
+            toast("終了処理中に開始されたダウンロードが中断されたため、処理を中止しました")
+            return
+        }
         if let transfer = downloads.first(where: \.active),
             let position = session.spaces.firstIndex(where: { $0.id == transfer.spaceID })
         {
@@ -348,12 +359,6 @@ struct Download: Identifiable {
             panel = .downloads
             toast("ダウンロードの完了を待つか、キャンセルしてください")
             return
-        }
-        if let download = downloads.first(where: { interrupted.contains($0.tabID) }),
-            let position = session.spaces.firstIndex(where: { $0.id == download.spaceID })
-        {
-            switchSpace(position)
-            panel = .downloads
         }
         toast("終了処理中に開始されたダウンロードが中断されたため、処理を中止しました")
     }
@@ -467,7 +472,7 @@ struct Download: Identifiable {
             closeQueue.removeFirst()
             if transferring.contains(id) {
                 cancelBatch()
-                showActiveTransfer()
+                showActiveTransfer(for: id)
                 return
             }
             guard let page = pages[id] else { continue }

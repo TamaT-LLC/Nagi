@@ -480,7 +480,7 @@ MainActor.assumeIsolated {
         controller.waitForUpdaterCleanup()
         if let prepared = controller.pendingUpdate {
             var linksSaved = true
-            var copied = false
+            var copiedChangeCount: Int?
             while controller.hasRemainingLinks {
                 do {
                     try controller.persistPendingLinks()
@@ -495,15 +495,19 @@ MainActor.assumeIsolated {
                         allURLsText.count > 200_000
                         ? String(allURLsText.prefix(200_000)) + "\n…（以下省略。「URL をコピー」で全件コピーできます）"
                         : allURLsText
+                    let stillCopied =
+                        copiedChangeCount != nil && NSPasteboard.general.changeCount == copiedChangeCount
                     NSApp.activate()
                     let alert = NSAlert()
                     alert.alertStyle = .warning
                     alert.messageText = "外部リンク \(urls.count) 件を保存できないため再起動を続行できません"
                     alert.informativeText =
                         detail
-                        + (copied
+                        + (stillCopied
                             ? "\n未保存の URL をクリップボードにコピーしました。再試行するか、不要であれば破棄して中止できます。"
-                            : "\n下の未保存 URL をコピーして控えるか、空き容量や権限を確認して再試行してください。")
+                            : copiedChangeCount != nil
+                                ? "\nクリップボードの内容が変更されました。必要なら「URL をコピー」で再コピーするか、空き容量や権限を確認して再試行してください。"
+                                : "\n下の未保存 URL をコピーして控えるか、空き容量や権限を確認して再試行してください。")
                     alert.accessoryView = makeUnsavedLinksAccessory(previewText)
                     alert.addButton(withTitle: "再試行")
                     alert.addButton(withTitle: "URL をコピー")
@@ -512,16 +516,23 @@ MainActor.assumeIsolated {
                     if response == .alertSecondButtonReturn {
                         NSPasteboard.general.clearContents()
                         if NSPasteboard.general.setString(allURLsText, forType: .string) {
-                            copied = true
+                            copiedChangeCount = NSPasteboard.general.changeCount
+                        } else {
+                            copiedChangeCount = nil
                         }
                     } else if response == .alertThirdButtonReturn {
+                        let stillCopiedAtConfirm =
+                            copiedChangeCount != nil
+                            && NSPasteboard.general.changeCount == copiedChangeCount
                         let confirm = NSAlert()
                         confirm.alertStyle = .critical
                         confirm.messageText = "未保存の URL \(urls.count) 件を破棄しますか？"
                         confirm.informativeText =
-                            copied
+                            stillCopiedAtConfirm
                             ? "URL はクリップボードにコピー済みです。破棄してアップデートを中止し、元の Nagi を起動しますか？"
-                            : "これらの URL はまだコピーされていません。破棄すると復元できなくなります。本当にアップデートを中止しますか？"
+                            : copiedChangeCount != nil
+                                ? "クリップボードの内容が変更されています。必要なら戻って「URL をコピー」をやり直してください。このまま破棄すると復元できません。本当にアップデートを中止しますか？"
+                                : "これらの URL はまだコピーされていません。破棄すると復元できなくなります。本当にアップデートを中止しますか？"
                         confirm.addButton(withTitle: "キャンセル")
                         confirm.addButton(withTitle: "破棄して中止")
                         if confirm.runModal() == .alertSecondButtonReturn {

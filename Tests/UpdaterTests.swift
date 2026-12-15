@@ -586,11 +586,29 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     try fm.moveItem(at: targetPlist, to: externalPlist)
     try fm.createSymbolicLink(at: targetPlist, withDestinationURL: externalPlist)
     check(TargetSnapshot.capture(at: symlinkPlistApp) == nil, "シンボリックリンクの Info.plist はスナップショット取得を拒否")
-    let oversizedPlistApp = work.appendingPathComponent("OversizedPlist.app", isDirectory: true)
-    try makeMockApp(at: oversizedPlistApp, version: "0.1.0")
-    try Data(repeating: 0x20, count: 1_048_577).write(
-        to: oversizedPlistApp.appendingPathComponent("Contents/Info.plist"))
-    check(TargetSnapshot.capture(at: oversizedPlistApp) == nil, "サイズ上限超えの Info.plist はスナップショット取得を拒否")
+    let sizedPlistApp = work.appendingPathComponent("SizedPlist.app", isDirectory: true)
+    try makeMockApp(at: sizedPlistApp, version: "0.1.0")
+    let sizedPlistURL = sizedPlistApp.appendingPathComponent("Contents/Info.plist")
+    let validUnderLimit = try PropertyListSerialization.data(
+        fromPropertyList: [
+            "CFBundleIdentifier": "jp.tamat.nagi",
+            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleExecutable": "Nagi",
+            "Padding": String(repeating: "a", count: 900_000),
+        ], format: .xml, options: 0)
+    check(validUnderLimit.count <= 1_048_576, "上限内の有効な plist テストデータを生成")
+    try validUnderLimit.write(to: sizedPlistURL)
+    check(TargetSnapshot.capture(at: sizedPlistApp) != nil, "1 MiB 以内の有効な Info.plist はスナップショット取得を受理")
+    let validOverLimit = try PropertyListSerialization.data(
+        fromPropertyList: [
+            "CFBundleIdentifier": "jp.tamat.nagi",
+            "CFBundleShortVersionString": "0.1.0",
+            "CFBundleExecutable": "Nagi",
+            "Padding": String(repeating: "a", count: 1_100_000),
+        ], format: .xml, options: 0)
+    check(validOverLimit.count > 1_048_576, "上限超えの有効な plist テストデータを生成")
+    try validOverLimit.write(to: sizedPlistURL)
+    check(TargetSnapshot.capture(at: sizedPlistApp) == nil, "1 MiB を超える有効な Info.plist はサイズ制限で拒否")
 
     let errorFile = UpdateInstaller.lastFailureURL(in: storeDir)
     UpdateInstaller.recordFailure("署名を確認できませんでした。", to: errorFile)
@@ -886,6 +904,14 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         $0.hasPrefix(".Nagi.update-")
     }
     check(backupsAfterTamperedIncoming.count == 1, "退避先差し替え時は外部配置アプリを削除せず両方保持")
+    let tamperedTargetMarker = try String(
+        contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    let tamperedBackupMarker = try String(
+        contentsOf: installDir.appendingPathComponent(backupsAfterTamperedIncoming[0])
+            .appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    check(
+        tamperedTargetMarker == "new-version" && tamperedBackupMarker == "external-0.3.0",
+        "退避先差し替え後は配置先と退避先の両方のアプリ内容を損なわずに保持")
     for leftover in backupsAfterTamperedIncoming {
         try fm.removeItem(at: installDir.appendingPathComponent(leftover))
     }
@@ -895,6 +921,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     // 初回交換で退避した対象がスナップショットを取れない不正ディレクトリだった場合、新版も削除せず両方を保持して報告
     let brokenExternal = work.appendingPathComponent("BrokenExternal.app", isDirectory: true)
     try fm.createDirectory(at: brokenExternal, withIntermediateDirectories: true)
+    try Data("broken-external".utf8).write(to: brokenExternal.appendingPathComponent("broken-marker.txt"))
     var injectedBrokenExternal = false
     do {
         try UpdateInstaller.replaceBundleAndRelaunch(
@@ -925,6 +952,14 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         $0.hasPrefix(".Nagi.update-")
     }
     check(backupsAfterUnverifiableRestore.count == 1, "復元先を確認できない場合は新版を削除せず両方を保持")
+    let brokenRestoredMarker = try String(
+        contentsOf: targetApp.appendingPathComponent("broken-marker.txt"), encoding: .utf8)
+    let keptNewCandidateMarker = try String(
+        contentsOf: installDir.appendingPathComponent(backupsAfterUnverifiableRestore[0])
+            .appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    check(
+        brokenRestoredMarker == "broken-external" && keptNewCandidateMarker == "new-version",
+        "復元先スナップショット取得不可時は配置先の復元内容と退避先の新版を両方保持")
     for leftover in backupsAfterUnverifiableRestore {
         try fm.removeItem(at: installDir.appendingPathComponent(leftover))
     }
@@ -965,10 +1000,19 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
                 && error.message.contains(".Nagi.update-"),
             "元の配置へ戻す交換の失敗時は oldAppAvailable = false と実際の配置・退避先を報告")
     }
+    check(restoreBackSwapAttempts.withLock { $0 } == 3, "不一致検出後に元の配置へ戻す 3 回目の交換を実際に試行")
     let backupsAfterRestoreBackFail = try fm.contentsOfDirectory(atPath: installDir.path).filter {
         $0.hasPrefix(".Nagi.update-")
     }
     check(backupsAfterRestoreBackFail.count == 1, "3 回目の交換失敗時も両方のアプリを削除せず保持")
+    let restoreFailTargetMarker = try String(
+        contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    let restoreFailBackupMarker = try String(
+        contentsOf: installDir.appendingPathComponent(backupsAfterRestoreBackFail[0])
+            .appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    check(
+        restoreFailTargetMarker == "old-version" && restoreFailBackupMarker == "external-0.3.0",
+        "3 回目の交換失敗時も配置先と退避先の両方のアプリ内容を保持")
     for leftover in backupsAfterRestoreBackFail {
         try fm.removeItem(at: installDir.appendingPathComponent(leftover))
     }
@@ -1339,6 +1383,21 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check(mock.withLock { $0.prepareCount } == countBeforeReuse + 1, "破棄後の再開始では再準備を実行")
     let consumed = updater.consumePendingInstall()
     check(consumed?.release == parsed && updater.consumePendingInstall() == nil, "適用予約を 1 度だけ取り出す")
+    if let consumed {
+        // ヘルパーが .helper.lock を保持している間は discardAbortedInstall でもステージングを削除しない
+        let helperHolding = FileLock.acquireExclusiveNonBlocking(
+            at: UpdateInstaller.helperLockURL(in: consumed.stagingRoot))
+        check(helperHolding != nil, "中止時のヘルパーロック検証用リースを取得")
+        updater.discardAbortedInstall(consumed)
+        check(
+            fm.fileExists(atPath: consumed.stagingRoot.path),
+            "ヘルパーが .helper.lock を保持している間は discardAbortedInstall で削除しない")
+        helperHolding?.release()
+        updater.discardAbortedInstall(consumed)
+        check(
+            !fm.fileExists(atPath: consumed.stagingRoot.path),
+            "ヘルパーのロック解放後は discardAbortedInstall で安全に削除")
+    }
 
     // 最新版チェックと手動エラー
     let upToDateUpdater = AppUpdater(
