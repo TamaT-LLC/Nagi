@@ -117,6 +117,7 @@ struct Download: Identifiable {
     private var enteredFullScreen = false
     weak var window: NSWindow?
     var onBeforeRestartShutdown: (() throws -> Void)?
+    var onBatchCancelled: (() -> Void)?
     var onStopped: ((PreparedUpdate?) -> Void)?
     private var restartAfterShutdown = false
     private var pendingUpdateRestart = false
@@ -448,6 +449,7 @@ struct Download: Identifiable {
             updater.cancelPendingRestart()
         }
         display()
+        onBatchCancelled?()
     }
 
     func toast(_ text: String) {

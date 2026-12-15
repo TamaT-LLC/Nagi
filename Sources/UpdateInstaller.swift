@@ -648,8 +648,18 @@ enum UpdateInstaller {
         guard data.count <= maxPendingLinksBytes else {
             throw UpdateError.installFailed("保留中の URL の保存サイズが上限を超えました。")
         }
-        try data.write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        let updatesDir = file.deletingLastPathComponent()
+        let candidate = updatesDir.appendingPathComponent(".pending-links-\(UUID().uuidString).tmp")
+        do {
+            try data.write(to: candidate, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: candidate.path)
+            guard rename(candidate.path, file.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: candidate)
+            throw error
+        }
     }
 
     static func consumePendingLinks(in storeDirectory: URL) -> [URL] {

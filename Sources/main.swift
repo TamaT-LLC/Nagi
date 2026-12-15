@@ -62,6 +62,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         model.onBeforeRestartShutdown = { [weak self] in
             try self?.persistPendingLinks()
         }
+        model.onBatchCancelled = { [weak self] in
+            self?.openPendingLinks()
+        }
         model.onStopped = { [weak self] prepared in
             self?.pendingUpdate = prepared
             self?.finish()
