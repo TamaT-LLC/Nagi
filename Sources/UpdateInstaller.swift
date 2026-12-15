@@ -335,15 +335,57 @@ enum CodeSignatureInspector {
         return result.exitCode == 0 && parseSyspolicyDistributionOutput(result.stdout)
     }
 
-    static func readBundleInfo(
-        at appURL: URL
-    ) -> (bundleID: String, version: AppVersion, minOS: String?, executable: String)? {
+    enum FileReadResult {
+        case success(Data)
+        case notFound
+        case notRegularFile
+        case tooLarge
+        case readFailed
+    }
+
+    static func readRegularFile(at url: URL, maxBytes: Int) -> FileReadResult {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { return .notFound }
+            if errno == ELOOP { return .notRegularFile }
+            return .readFailed
+        }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { return .readFailed }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return .notRegularFile }
+        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else { return .tooLarge }
+        var data = Data()
+        data.reserveCapacity(min(Int(st.st_size), maxBytes))
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let count = read(fd, &buffer, buffer.count)
+            if count > 0 {
+                if data.count + count > maxBytes { return .tooLarge }
+                data.append(contentsOf: buffer[..<count])
+            } else if count == 0 {
+                return .success(data)
+            } else if errno == EINTR {
+                continue
+            } else {
+                return .readFailed
+            }
+        }
+    }
+
+    struct BundleInfo {
+        let bundleID: String
+        let version: AppVersion
+        let minOS: String?
+        let executable: String
+        let plistData: Data
+    }
+
+    static func readBundleInfoWithData(at appURL: URL) -> BundleInfo? {
         guard isRealDirectory(appURL) else { return nil }
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
-        guard isRealRegularFile(plistURL),
-            let attrs = try? FileManager.default.attributesOfItem(atPath: plistURL.path),
-            let size = attrs[.size] as? Int, (1...1_048_576).contains(size),
-            let data = try? Data(contentsOf: plistURL),
+        guard case .success(let data) = readRegularFile(at: plistURL, maxBytes: 1_048_576),
+            !data.isEmpty,
             let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
             let bundleID = plist["CFBundleIdentifier"] as? String,
             let versionString = plist["CFBundleShortVersionString"] as? String,
@@ -352,7 +394,15 @@ enum CodeSignatureInspector {
             !executable.isEmpty, !executable.contains("/"), executable != ".", executable != ".."
         else { return nil }
         let minOS = plist["LSMinimumSystemVersion"] as? String
-        return (bundleID, version, minOS, executable)
+        return BundleInfo(
+            bundleID: bundleID, version: version, minOS: minOS, executable: executable, plistData: data)
+    }
+
+    static func readBundleInfo(
+        at appURL: URL
+    ) -> (bundleID: String, version: AppVersion, minOS: String?, executable: String)? {
+        guard let info = readBundleInfoWithData(at: appURL) else { return nil }
+        return (info.bundleID, info.version, info.minOS, info.executable)
     }
 
     static func verifyCandidateApp(
@@ -563,16 +613,14 @@ struct TargetSnapshot: Equatable {
         var dirStat = stat()
         guard lstat(appURL.path, &dirStat) == 0,
             (dirStat.st_mode & S_IFMT) == S_IFDIR,
-            let info = CodeSignatureInspector.readBundleInfo(at: appURL)
+            let info = CodeSignatureInspector.readBundleInfoWithData(at: appURL)
         else { return nil }
-        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
         let execURL = appURL.appendingPathComponent("Contents/MacOS/\(info.executable)")
         var execStat = stat()
         guard lstat(execURL.path, &execStat) == 0,
-            (execStat.st_mode & S_IFMT) == S_IFREG,
-            let plistData = try? Data(contentsOf: plistURL)
+            (execStat.st_mode & S_IFMT) == S_IFREG
         else { return nil }
-        let digest = Data(SHA256.hash(data: plistData))
+        let digest = Data(SHA256.hash(data: info.plistData))
         return TargetSnapshot(
             device: dirStat.st_dev,
             inode: dirStat.st_ino,
@@ -584,8 +632,37 @@ struct TargetSnapshot: Equatable {
     }
 }
 
+final class ActiveCleanupRegistry: @unchecked Sendable {
+    static let shared = ActiveCleanupRegistry()
+    private let lock = NSLock()
+    private var entries: [UUID: URL] = [:]
+
+    func register(stagingRoot: URL) -> UUID {
+        let id = UUID()
+        lock.lock()
+        entries[id] = stagingRoot
+        lock.unlock()
+        return id
+    }
+
+    func unregister(_ id: UUID) {
+        lock.lock()
+        entries.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func activeStagingRoots(in storeDirectory: URL) -> [URL] {
+        let updatesPath = UpdateInstaller.updatesDirectory(in: storeDirectory).standardizedFileURL.path
+        lock.lock()
+        let values = Array(entries.values)
+        lock.unlock()
+        return values.filter { $0.deletingLastPathComponent().standardizedFileURL.path == updatesPath }
+    }
+}
+
 enum UpdateInstaller {
     static let helperFlag = "--apply-update"
+    static let cleanupFlag = "--cleanup-staging"
 
     static func updatesDirectory(in storeDirectory: URL) -> URL {
         storeDirectory.appendingPathComponent("Updates", isDirectory: true)
@@ -632,14 +709,16 @@ enum UpdateInstaller {
         _ = try prepareUpdatesRoot(in: storeDirectory)
         let file = pendingLinksURL(in: storeDirectory)
         var merged = [String]()
-        if (try? FileManager.default.attributesOfItem(atPath: file.path)) != nil {
-            guard CodeSignatureInspector.isRealRegularFile(file) else {
-                throw UpdateError.installFailed("保留中の URL を保存するファイルが不正です。")
-            }
-            let existingData = try Data(contentsOf: file)
-            guard existingData.count <= maxPendingLinksBytes else {
-                throw UpdateError.installFailed("保留中の URL の保存サイズが上限を超えています。")
-            }
+        switch CodeSignatureInspector.readRegularFile(at: file, maxBytes: maxPendingLinksBytes) {
+        case .notFound:
+            break
+        case .notRegularFile:
+            throw UpdateError.installFailed("保留中の URL を保存するファイルが不正です。")
+        case .tooLarge:
+            throw UpdateError.installFailed("保留中の URL の保存サイズが上限を超えています。")
+        case .readFailed:
+            throw UpdateError.installFailed("保留中の URL ファイルを読み取れませんでした。")
+        case .success(let existingData):
             let existing = try JSONDecoder().decode([String].self, from: existingData)
             merged.append(contentsOf: existing.compactMap { Address.web($0)?.absoluteString })
         }
@@ -662,14 +741,29 @@ enum UpdateInstaller {
         }
     }
 
-    static func consumePendingLinks(in storeDirectory: URL) -> [URL] {
+    static func consumePendingLinks(in storeDirectory: URL) throws -> [URL] {
         let file = pendingLinksURL(in: storeDirectory)
-        guard CodeSignatureInspector.isRealRegularFile(file) else { return [] }
-        defer { try? FileManager.default.removeItem(at: file) }
-        guard let data = try? Data(contentsOf: file), data.count <= maxPendingLinksBytes,
-            let strings = try? JSONDecoder().decode([String].self, from: data)
-        else { return [] }
-        return strings.compactMap { Address.web($0) }
+        switch CodeSignatureInspector.readRegularFile(at: file, maxBytes: maxPendingLinksBytes) {
+        case .notFound:
+            return []
+        case .notRegularFile:
+            throw UpdateError.installFailed("保留中の URL ファイルが不正なため読み込めませんでした。")
+        case .tooLarge:
+            throw UpdateError.installFailed("保留中の URL ファイルが上限サイズを超えているため読み込めませんでした。")
+        case .readFailed:
+            throw UpdateError.installFailed("保留中の URL ファイルを読み取れませんでした。")
+        case .success(let data):
+            let strings: [String]
+            do {
+                strings = try JSONDecoder().decode([String].self, from: data)
+            } catch {
+                throw UpdateError.installFailed("保留中の URL ファイルの形式が正しくないため読み込めませんでした。")
+            }
+            let urls = strings.compactMap { Address.web($0) }
+            // 正常に読み取り・復号できた場合だけ削除し、失敗時は復旧用にファイルを保持する。
+            try? FileManager.default.removeItem(at: file)
+            return urls
+        }
     }
 
     static func prepareUpdatesRoot(in storeDirectory: URL) throws -> URL {
@@ -686,12 +780,26 @@ enum UpdateInstaller {
         return root
     }
 
-    static func makeStagingRoot(in storeDirectory: URL) throws -> URL {
+    /// 掃除対象の `staging-*` として公開する前に `.owner.lock` を取得し、他起動の清掃と競合しないようにする。
+    static func makeOwnedStagingRoot(in storeDirectory: URL) throws -> (root: URL, lock: FileLock) {
         let root = try prepareUpdatesRoot(in: storeDirectory)
-        let staging = root.appendingPathComponent("staging-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        return staging
+        let id = UUID().uuidString
+        let pending = root.appendingPathComponent(".creating-\(id)", isDirectory: true)
+        let staging = root.appendingPathComponent("staging-\(id)", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: pending, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        guard let lock = FileLock.acquireExclusiveNonBlocking(at: ownerLockURL(in: pending)) else {
+            try? fm.removeItem(at: pending)
+            throw UpdateError.installFailed("アップデート用の一時フォルダを確保できませんでした。")
+        }
+        guard rename(pending.path, staging.path) == 0 else {
+            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            lock.release()
+            try? fm.removeItem(at: pending)
+            throw err
+        }
+        return (staging, lock)
     }
 
     static func cleanupOldStaging(in storeDirectory: URL, keeping active: URL? = nil) {
@@ -708,9 +816,11 @@ enum UpdateInstaller {
 
     static func consumeLastFailure(in storeDirectory: URL) -> String? {
         let file = lastFailureURL(in: storeDirectory)
-        guard CodeSignatureInspector.isRealRegularFile(file) else { return nil }
-        defer { try? FileManager.default.removeItem(at: file) }
-        guard let data = try? Data(contentsOf: file), data.count <= 4096,
+        guard case .success(let data) = CodeSignatureInspector.readRegularFile(at: file, maxBytes: 4096) else {
+            return nil
+        }
+        try? FileManager.default.removeItem(at: file)
+        guard
             let text = String(data: data, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
             !text.isEmpty
@@ -742,6 +852,7 @@ enum UpdateInstaller {
         let mountPoint = stagingRoot.appendingPathComponent("mount", isDirectory: true)
         try fm.createDirectory(
             at: mountPoint, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let cleanupID = ActiveCleanupRegistry.shared.register(stagingRoot: stagingRoot)
         let attach = ProcessRunner.run(
             executable: "/usr/bin/hdiutil",
             arguments: [
@@ -757,6 +868,9 @@ enum UpdateInstaller {
                 arguments: ["detach", mountPoint.path, "-force"],
                 timeout: 15)
             try? fm.removeItem(at: mountPoint)
+            if (try? fm.attributesOfItem(atPath: mountPoint.path)) == nil {
+                ActiveCleanupRegistry.shared.unregister(cleanupID)
+            }
             if cancelToken?.isCancelled == true { throw UpdateError.cancelled }
             throw UpdateError.invalidArchive
         }
@@ -774,6 +888,9 @@ enum UpdateInstaller {
                         timeout: 15)
                 }
                 try? fm.removeItem(at: mountPoint)
+                if (try? fm.attributesOfItem(atPath: mountPoint.path)) == nil {
+                    ActiveCleanupRegistry.shared.unregister(cleanupID)
+                }
             }
             if cancelToken?.isCancelled == true { throw UpdateError.cancelled }
             let mountedApp = mountPoint.appendingPathComponent("Nagi.app", isDirectory: true)
@@ -894,8 +1011,94 @@ enum UpdateInstaller {
     }
 
     @discardableResult
+    static func launchCleanupHelper(
+        stagingRoot: URL,
+        executableURL: URL? = Bundle.main.executableURL
+    ) -> Bool {
+        if let executableURL {
+            let process = Process()
+            process.executableURL = executableURL
+            process.arguments = [
+                cleanupFlag,
+                String(ProcessInfo.processInfo.processIdentifier),
+                stagingRoot.path,
+            ]
+            process.currentDirectoryURL = URL(fileURLWithPath: "/")
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            if (try? process.run()) != nil { return true }
+        }
+        let mountPoint = stagingRoot.appendingPathComponent("mount", isDirectory: true)
+        if CodeSignatureInspector.isRealDirectory(mountPoint) {
+            let detach = Process()
+            detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            detach.arguments = ["detach", mountPoint.path, "-force"]
+            detach.currentDirectoryURL = URL(fileURLWithPath: "/")
+            detach.standardInput = FileHandle.nullDevice
+            detach.standardOutput = FileHandle.nullDevice
+            detach.standardError = FileHandle.nullDevice
+            if (try? detach.run()) != nil { return true }
+        }
+        return false
+    }
+
+    private static func handleCleanupInvocation(arguments: [String]) -> Int32 {
+        guard arguments.count == 4,
+            let parentPID = pid_t(arguments[2]), parentPID > 1,
+            !arguments[3].split(separator: "/").contains("..")
+        else { return 2 }
+        let stagingRoot = URL(fileURLWithPath: arguments[3], isDirectory: true)
+        guard stagingRoot.path.hasPrefix("/"),
+            stagingRoot.lastPathComponent.hasPrefix("staging-"),
+            stagingRoot.deletingLastPathComponent().lastPathComponent == "Updates"
+        else { return 2 }
+
+        switch waitForProcessExit(pid: parentPID, timeout: 30) {
+        case .exited:
+            break
+        case .timedOut:
+            return 1
+        case .failed:
+            guard isProcessGone(parentPID) else { return 1 }
+        }
+        let fm = FileManager.default
+        guard CodeSignatureInspector.isRealDirectory(stagingRoot) else { return 0 }
+        guard let helperLock = FileLock.acquireExclusiveNonBlocking(at: helperLockURL(in: stagingRoot)) else {
+            return 0
+        }
+        defer { helperLock.release() }
+        guard !isLockFileHeld(at: ownerLockURL(in: stagingRoot)) else { return 0 }
+        let mountPoint = stagingRoot.appendingPathComponent("mount", isDirectory: true)
+        if CodeSignatureInspector.isRealDirectory(mountPoint) {
+            let detach = ProcessRunner.run(
+                executable: "/usr/bin/hdiutil",
+                arguments: ["detach", mountPoint.path],
+                timeout: 30)
+            if detach.exitCode != 0 {
+                _ = ProcessRunner.run(
+                    executable: "/usr/bin/hdiutil",
+                    arguments: ["detach", mountPoint.path, "-force"],
+                    timeout: 15)
+            }
+            try? fm.removeItem(at: mountPoint)
+        }
+        if (try? fm.attributesOfItem(atPath: mountPoint.path)) == nil,
+            !isLockFileHeld(at: ownerLockURL(in: stagingRoot)),
+            CodeSignatureInspector.isRealDirectory(stagingRoot)
+        {
+            try? fm.removeItem(at: stagingRoot)
+        }
+        return 0
+    }
+
+    @discardableResult
     static func handleHelperInvocationIfNeeded(arguments: [String] = CommandLine.arguments) -> Int32? {
-        guard arguments.count >= 2, arguments[1] == helperFlag else { return nil }
+        guard arguments.count >= 2 else { return nil }
+        if arguments[1] == cleanupFlag {
+            return handleCleanupInvocation(arguments: arguments)
+        }
+        guard arguments[1] == helperFlag else { return nil }
         guard arguments.count == 8,
             let parentPID = pid_t(arguments[2]), parentPID > 1,
             let expectedVersion = AppVersion(arguments[7], requirePrefixV: false)
@@ -1040,31 +1243,44 @@ enum UpdateInstaller {
             throw ReplaceFailure(message: "新しいアプリと現在のアプリを置き換えられませんでした。", oldAppAvailable: true)
         }
 
-        // targetApp が自分で配置した新版 (expectedCandidate) のままである場合のみ戻して新版を削除する。
+        // targetApp が自分で配置した新版 (expectedCandidate) のままで、復元後の targetApp も期待どおりの場合のみ新版を削除する。
         // 外部処理が別版を配置していた場合は上書きも削除もせず、復旧情報を残す。
         func safeRollback(
+            expectedRestored: TargetSnapshot?,
             restoredMessage: String,
             changedExternallyMessage: String,
             failedMessage: String
         ) -> ReplaceFailure {
+            let recoveryDetail = "（現在のアプリ: \(targetApp.path)、退避先: \(incoming.lastPathComponent)）"
             guard TargetSnapshot.capture(at: targetApp) == expectedCandidate else {
                 return ReplaceFailure(message: changedExternallyMessage, oldAppAvailable: false)
             }
             guard swapBundles(incoming, targetApp) else {
-                return ReplaceFailure(message: failedMessage, oldAppAvailable: false)
+                return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
             }
             if TargetSnapshot.capture(at: incoming) == expectedCandidate {
-                try? fm.removeItem(at: incoming)
-                return ReplaceFailure(message: restoredMessage, oldAppAvailable: true)
+                if let expectedRestored {
+                    if TargetSnapshot.capture(at: targetApp) == expectedRestored {
+                        try? fm.removeItem(at: incoming)
+                        return ReplaceFailure(message: restoredMessage, oldAppAvailable: true)
+                    }
+                } else {
+                    try? fm.removeItem(at: incoming)
+                    return ReplaceFailure(message: restoredMessage, oldAppAvailable: false)
+                }
             }
-            // 交換の瞬間に別版が入り込んだ場合は削除せず、元の配置へ戻す試みだけ行う。
-            _ = swapBundles(incoming, targetApp)
-            return ReplaceFailure(message: changedExternallyMessage, oldAppAvailable: false)
+            // 交換の瞬間に別版が入り込んだり退避先が変わっていた場合は削除せず、元の配置へ戻す。
+            if swapBundles(incoming, targetApp) {
+                return ReplaceFailure(message: changedExternallyMessage, oldAppAvailable: false)
+            }
+            return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
         }
 
         // 交換直後に、実際に取り出された対象が検証前と同一か確認する。
-        guard TargetSnapshot.capture(at: incoming) == expectedTarget else {
+        let swappedOut = TargetSnapshot.capture(at: incoming)
+        guard swappedOut == expectedTarget else {
             throw safeRollback(
+                expectedRestored: swappedOut,
                 restoredMessage: "更新前に対象のアプリが変更されたため、アップデートを中止しました。",
                 changedExternallyMessage: "更新中に別の処理がアプリを変更したため、上書きせずに中止しました。",
                 failedMessage: "更新前に対象のアプリが変更され、元の状態への復元にも失敗しました。")
@@ -1072,6 +1288,7 @@ enum UpdateInstaller {
         // 交換後、incoming が旧版になる。新版の起動依頼が成功してから旧版を削除する。
         guard relaunch(targetApp) else {
             throw safeRollback(
+                expectedRestored: expectedTarget,
                 restoredMessage: "新しい Nagi を起動できなかったため、元のバージョンに戻しました。",
                 changedExternallyMessage: "新しい Nagi を起動できませんでしたが、別の処理がアプリを変更していたため現在のアプリを保持しました。",
                 failedMessage: "新しい Nagi を起動できず、元のバージョンへの自動復元にも失敗しました。")

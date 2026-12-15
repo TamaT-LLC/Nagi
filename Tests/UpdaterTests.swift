@@ -517,11 +517,15 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
 
     let storeDir = work.appendingPathComponent("Store", isDirectory: true)
     try fm.createDirectory(at: storeDir, withIntermediateDirectories: true)
-    let staleStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
-    let lockedStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
-    let keepStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
-    let ownerLease = FileLock.acquireExclusiveNonBlocking(at: UpdateInstaller.ownerLockURL(in: lockedStaging))
-    check(ownerLease != nil && UpdateInstaller.isStagingInUse(lockedStaging), "親プロセスのステージング保護ロックを取得")
+    let (staleStaging, staleLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    staleLock.release()
+    let (lockedStaging, ownerLease) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    let (keepStaging, keepLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    defer { keepLock.release() }
+    check(
+        lockedStaging.lastPathComponent.hasPrefix("staging-")
+            && UpdateInstaller.isStagingInUse(lockedStaging),
+        "makeOwnedStagingRoot は公開時点で親ロックを保持している")
     UpdateInstaller.cleanupOldStaging(in: storeDir, keeping: keepStaging)
     check(
         !fm.fileExists(atPath: staleStaging.path) && fm.fileExists(atPath: keepStaging.path)
@@ -529,7 +533,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         "古い領域のみ削除し、保持中と親ロック中のステージングを保護")
     let helperLease = FileLock.acquireExclusiveNonBlocking(at: UpdateInstaller.helperLockURL(in: lockedStaging))
     check(helperLease != nil, "ヘルパーへのオーバーラップリースを取得")
-    ownerLease?.release()
+    ownerLease.release()
     check(UpdateInstaller.isStagingInUse(lockedStaging), "親ロック解放後もヘルパーロック中は保護を継続")
     UpdateInstaller.cleanupOldStaging(in: storeDir, keeping: keepStaging)
     check(fm.fileExists(atPath: lockedStaging.path), "ヘルパーロック中は別起動の清掃でも削除されない")
@@ -538,20 +542,73 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     UpdateInstaller.cleanupOldStaging(in: storeDir, keeping: keepStaging)
     check(!fm.fileExists(atPath: lockedStaging.path), "リース解放後は古いステージングを削除")
 
+    // StagingHandoff: キャンセルと結果受け渡しの直列化を検証
+    let (handoffRoot1, handoffLock1) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    let handoff1 = StagingHandoff()
+    handoff1.cancelAndDiscardIfUnclaimed()
+    check(!handoff1.deliver(stagingRoot: handoffRoot1, ownerLock: handoffLock1), "キャンセル後の deliver は失敗する")
+    handoffLock1.release()
+    try? fm.removeItem(at: handoffRoot1)
+
+    let (handoffRoot2, handoffLock2) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    let handoff2 = StagingHandoff()
+    check(handoff2.deliver(stagingRoot: handoffRoot2, ownerLock: handoffLock2), "未キャンセル時は deliver に成功")
+    handoff2.cancelAndDiscardIfUnclaimed()
+    check(
+        !fm.fileExists(atPath: handoffRoot2.path) && handoff2.claim() == nil,
+        "deliver 後に未引き取りのままキャンセルされた候補は同期的に削除され claim も失敗する")
+
+    let (handoffRoot3, handoffLock3) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    let handoff3 = StagingHandoff()
+    check(handoff3.deliver(stagingRoot: handoffRoot3, ownerLock: handoffLock3), "引き取り用の deliver に成功")
+    let claimed3 = handoff3.claim()
+    check(claimed3 != nil, "未キャンセルの候補を claim で引き取れる")
+    handoff3.cancelAndDiscardIfUnclaimed()
+    check(
+        fm.fileExists(atPath: handoffRoot3.path) && UpdateInstaller.isStagingInUse(handoffRoot3),
+        "claim 済みの候補は cancelAndDiscardIfUnclaimed で削除されない")
+    claimed3?.release()
+    try? fm.removeItem(at: handoffRoot3)
+
+    // 上限付き O_NOFOLLOW 読み取りの検証（Info.plist / TargetSnapshot）
+    let symlinkPlistApp = work.appendingPathComponent("SymlinkPlist.app", isDirectory: true)
+    try makeMockApp(at: symlinkPlistApp, version: "0.1.0")
+    let targetPlist = symlinkPlistApp.appendingPathComponent("Contents/Info.plist")
+    let externalPlist = work.appendingPathComponent("ExternalInfo.plist")
+    try fm.moveItem(at: targetPlist, to: externalPlist)
+    try fm.createSymbolicLink(at: targetPlist, withDestinationURL: externalPlist)
+    check(TargetSnapshot.capture(at: symlinkPlistApp) == nil, "シンボリックリンクの Info.plist はスナップショット取得を拒否")
+    let oversizedPlistApp = work.appendingPathComponent("OversizedPlist.app", isDirectory: true)
+    try makeMockApp(at: oversizedPlistApp, version: "0.1.0")
+    try Data(repeating: 0x20, count: 1_048_577).write(
+        to: oversizedPlistApp.appendingPathComponent("Contents/Info.plist"))
+    check(TargetSnapshot.capture(at: oversizedPlistApp) == nil, "サイズ上限超えの Info.plist はスナップショット取得を拒否")
+
     let errorFile = UpdateInstaller.lastFailureURL(in: storeDir)
     UpdateInstaller.recordFailure("署名を確認できませんでした。", to: errorFile)
     check(UpdateInstaller.consumeLastFailure(in: storeDir) == "署名を確認できませんでした。", "前回の適用失敗を読み取り")
     check(UpdateInstaller.consumeLastFailure(in: storeDir) == nil, "読み取り後は失敗記録を削除")
 
-    // 再起動をまたぐ外部 URL の引き継ぎ（マージ・サイズ上限・不正ファイル拒否）
+    // 再起動をまたぐ外部 URL の引き継ぎ（マージ・サイズ上限・不正ファイル拒否・破損時保持）
     let linkA = URL(string: "https://example.org/a")!
     let linkB = URL(string: "https://example.org/b?x=1")!
     let linkC = URL(string: "https://example.org/c")!
     let badLink = URL(string: "file:///etc/passwd")!
     try UpdateInstaller.savePendingLinks([linkA, badLink, linkB], in: storeDir)
     try UpdateInstaller.savePendingLinks([linkC], in: storeDir)
-    check(UpdateInstaller.consumePendingLinks(in: storeDir) == [linkA, linkB, linkC], "安全な外部 URL をマージ保存・復元")
-    check(UpdateInstaller.consumePendingLinks(in: storeDir).isEmpty, "復元後は引き継ぎファイルを削除")
+    check((try UpdateInstaller.consumePendingLinks(in: storeDir)) == [linkA, linkB, linkC], "安全な外部 URL をマージ保存・復元")
+    check((try UpdateInstaller.consumePendingLinks(in: storeDir)).isEmpty, "復元後は引き継ぎファイルを削除")
+
+    // 破損した pending-links.json はエラーを返し、ファイルを削除せずに保持する
+    let pendingFile = UpdateInstaller.pendingLinksURL(in: storeDir)
+    try Data("{broken json".utf8).write(to: pendingFile)
+    do {
+        _ = try UpdateInstaller.consumePendingLinks(in: storeDir)
+        check(false, "破損した保留 URL ファイルは読み取りに失敗する")
+    } catch {
+        check(fm.fileExists(atPath: pendingFile.path), "復号失敗時に保留 URL ファイルを削除せず保持")
+    }
+    try fm.removeItem(at: pendingFile)
 
     let oversizedLinks = Array(repeating: linkA, count: 15_000)
     do {
@@ -560,15 +617,22 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     } catch {
         check(true, "保存側で復元上限を超える URL キューを拒否")
     }
-    let symlinkPending = UpdateInstaller.pendingLinksURL(in: storeDir)
-    try fm.createSymbolicLink(at: symlinkPending, withDestinationURL: errorFile)
+    try fm.createSymbolicLink(at: pendingFile, withDestinationURL: errorFile)
     do {
         try UpdateInstaller.savePendingLinks([linkA], in: storeDir)
         check(false, "シンボリックリンクへの URL 保存は失敗する")
     } catch {
         check(true, "通常ファイル以外の保存先を拒否")
     }
-    try fm.removeItem(at: symlinkPending)
+    do {
+        _ = try UpdateInstaller.consumePendingLinks(in: storeDir)
+        check(false, "シンボリックリンクの保留 URL ファイルは読み取りに失敗する")
+    } catch {
+        check(
+            (try? fm.attributesOfItem(atPath: pendingFile.path)) != nil,
+            "通常ファイル以外の保留 URL ファイルも削除せず保持")
+    }
+    try fm.removeItem(at: pendingFile)
 
     let installDir = work.appendingPathComponent("Apps", isDirectory: true)
     try fm.createDirectory(at: installDir, withIntermediateDirectories: true)
@@ -764,6 +828,85 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     try fm.removeItem(at: targetApp)
     try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
 
+    // 起動失敗を待つ間に退避先 incoming が別版 (0.3.0) に差し替えられていた場合、targetApp の復元成功扱いにしない
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            swapBundles: portableSwapDirectories,
+            relaunch: { _ in
+                if let backup = (try? fm.contentsOfDirectory(atPath: installDir.path))?
+                    .first(where: { $0.hasPrefix(".Nagi.update-") })
+                {
+                    let backupPath = installDir.appendingPathComponent(backup, isDirectory: true)
+                    try? fm.removeItem(at: backupPath)
+                    try? fm.copyItem(at: externalApp, to: backupPath)
+                }
+                return false
+            })
+        check(false, "退避先差し替え時はロールバック成功にしない")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(!error.oldAppAvailable, "退避先が別版に差し替えられていた場合は oldAppAvailable = false")
+    }
+    let backupsAfterTamperedIncoming = try fm.contentsOfDirectory(atPath: installDir.path).filter {
+        $0.hasPrefix(".Nagi.update-")
+    }
+    check(backupsAfterTamperedIncoming.count == 1, "退避先差し替え時は外部配置アプリを削除せず両方保持")
+    for leftover in backupsAfterTamperedIncoming {
+        try fm.removeItem(at: installDir.appendingPathComponent(leftover))
+    }
+    try fm.removeItem(at: targetApp)
+    try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
+
+    // ロールバック時の外部変更検出後、元の配置へ戻す 3 回目の交換も失敗した場合は両方を保持し配置先を報告する
+    let restoreBackSwapAttempts = LockedState(0)
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            swapBundles: { first, second in
+                let count = restoreBackSwapAttempts.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if count == 1 { return portableSwapDirectories(first, second) }
+                if count == 2 {
+                    // 交換の瞬間に targetApp が別版 (0.3.0) に差し替わった状況を模擬する
+                    try? fm.removeItem(at: second)
+                    try? fm.copyItem(at: externalApp, to: second)
+                    return portableSwapDirectories(first, second)
+                }
+                // 元の配置へ戻す 3 回目の交換を失敗させる
+                return false
+            },
+            relaunch: { _ in false })
+        check(false, "元の配置への復元交換失敗時はエラーを返す")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(
+            !error.oldAppAvailable && error.message.contains(targetApp.path)
+                && error.message.contains(".Nagi.update-"),
+            "元の配置へ戻す交換の失敗時は oldAppAvailable = false と実際の配置・退避先を報告")
+    }
+    let backupsAfterRestoreBackFail = try fm.contentsOfDirectory(atPath: installDir.path).filter {
+        $0.hasPrefix(".Nagi.update-")
+    }
+    check(backupsAfterRestoreBackFail.count == 1, "3 回目の交換失敗時も両方のアプリを削除せず保持")
+    for leftover in backupsAfterRestoreBackFail {
+        try fm.removeItem(at: installDir.appendingPathComponent(leftover))
+    }
+    try fm.removeItem(at: targetApp)
+    try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
+
     // 新版の起動失敗かつ復元 swap も失敗した場合は旧版バックアップを消さずに保持する
     let swapAttempts = LockedState(0)
     do {
@@ -822,10 +965,11 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
 
     // 実ボリュームが RENAME_SWAP 対応の場合のみ実際の renamex_np 動作を確認する
     if UpdateInstaller.defaultSupportsSwapRenaming(at: targetApp) {
-        let realStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
+        let (realStaging, realOwnerLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
         let realStagedApp = realStaging.appendingPathComponent("Nagi.app", isDirectory: true)
         try makeMockApp(at: realStagedApp, version: "0.3.0", marker: "real-swap-0.3.0")
         let realLease = FileLock.acquireExclusiveNonBlocking(at: UpdateInstaller.helperLockURL(in: realStaging))
+        realOwnerLock.release()
         defer { realLease?.release() }
         try UpdateInstaller.replaceBundleAndRelaunch(
             stagedApp: realStagedApp,
@@ -844,7 +988,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     }
 
     // ヘルパー起動ハンドシェイクと引数検証
-    let helperStaging = try UpdateInstaller.makeStagingRoot(in: storeDir)
+    let (helperStaging, helperOwnerLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
     let helperPrepared = PreparedUpdate(
         release: parsed,
         stagedApp: helperStaging.appendingPathComponent("Nagi.app", isDirectory: true),
@@ -861,7 +1005,27 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             prepared: helperPrepared, targetApp: targetApp, storeDirectory: storeDir,
             executableURL: URL(fileURLWithPath: "/usr/bin/false")),
         "ヘルパーが OK を返さない場合は起動失敗と判定")
+    helperOwnerLock.release()
     try? fm.removeItem(at: helperStaging)
+
+    // 終了後のクリーンアップヘルパーの引数検証と動作検証
+    check(
+        UpdateInstaller.handleHelperInvocationIfNeeded(
+            arguments: ["Nagi", UpdateInstaller.cleanupFlag, String(shortPID), "/tmp/not-updates/staging-bad"])
+            == 2,
+        "Updates 配下以外のクリーンアップ対象パスを拒否")
+    let (cleanupTarget, cleanupLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    check(
+        UpdateInstaller.handleHelperInvocationIfNeeded(
+            arguments: ["Nagi", UpdateInstaller.cleanupFlag, String(shortPID), cleanupTarget.path]) == 0
+            && fm.fileExists(atPath: cleanupTarget.path),
+        "親ロック保持中のステージングはクリーンアップヘルパーでも削除しない")
+    cleanupLock.release()
+    check(
+        UpdateInstaller.handleHelperInvocationIfNeeded(
+            arguments: ["Nagi", UpdateInstaller.cleanupFlag, String(shortPID), cleanupTarget.path]) == 0
+            && !fm.fileExists(atPath: cleanupTarget.path),
+        "ロック解放後のステージングはクリーンアップヘルパーが削除する")
 
     check(UpdateInstaller.handleHelperInvocationIfNeeded(arguments: ["Nagi"]) == nil, "通常起動はヘルパー扱いしない")
     check(
@@ -942,32 +1106,35 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check(autoNotified == [v020!], "自動確認で更新通知コールバックを発火")
     check(mock.withLock { $0.fetchCount } == 1, "初回自動確認は 1 回だけ実行")
 
-    // 24 時間以内の自動チェックはスキップ（非同期タスク起動の余地を与えて検証）
-    clock = clock.addingTimeInterval(3600)
+    // 24 時間制限を 1 時間の再試行制限とは独立に検証（86399 秒後は 1 時間制限を超えるが 24 時間制限でスキップ）
+    clock = clock.addingTimeInterval(86399)
     updater.check()
-    check(updater.phase != .checking, "24 時間以内は即座に確認中へ遷移しない")
+    check(updater.phase != .checking, "86399 秒後は 24 時間制限で即座に確認中へ遷移しない")
     try await Task.sleep(nanoseconds: 50_000_000)
-    check(mock.withLock { $0.fetchCount } == 1, "24 時間以内の自動確認はスキップ")
+    check(mock.withLock { $0.fetchCount } == 1, "86399 秒後の自動確認は 24 時間制限でスキップ")
 
-    // 24 時間経過後に再自動チェックしても同バージョンは重複通知しない
-    clock = clock.addingTimeInterval(86400)
+    // ちょうど 24 時間（86400 秒）経過後に再自動チェックしても同バージョンは重複通知しない
+    clock = clock.addingTimeInterval(1)
     updater.check()
     for _ in 0..<50 where updater.phase == .checking { try await Task.sleep(nanoseconds: 10_000_000) }
-    check(mock.withLock { $0.fetchCount } == 2 && autoNotified == [v020!], "同バージョンの自動通知は重複させない")
+    check(mock.withLock { $0.fetchCount } == 2 && autoNotified == [v020!], "86400 秒後に再確認し同バージョンの通知は重複させない")
 
     // 開始通知が来ない場合は期限切れで待機を終了することを確認（期限切れ先行でも停止しない）
     let neverStarted = PrepareGate()
     check(await !neverStarted.waitUntilStarted(timeoutSeconds: 0.02), "準備が始まらない待機は期限切れで false を返す")
     check(await !neverStarted.waitUntilStarted(timeoutSeconds: 0.02), "すでに期限切れのゲートでも停止せず false を返す")
 
-    // ダウンロード中のキャンセル（試行専用ゲート + 期限付き待機で完全決定論的に検証）
-    let cancelGate = PrepareGate()
-    mock.withLock { $0.nextGate = cancelGate }
+    // 進行中ワーカーが終わる前にタイムアウトした場合は false と未掃除ルートを返し、完了後は true になる
+    let timeoutGate = PrepareGate()
+    mock.withLock { $0.nextGate = timeoutGate }
     updater.startUpdate()
-    check(await cancelGate.waitUntilStarted(timeoutSeconds: 5), "キャンセル検証の準備処理が開始された")
+    check(await timeoutGate.waitUntilStarted(timeoutSeconds: 5), "クリーンアップ待機タイムアウト検証の準備処理が開始された")
+    check(
+        !updater.waitForBackgroundCleanup(timeout: 0.02) && !updater.pendingCleanupStagingRoots().isEmpty,
+        "ワーカー進行中の待機タイムアウト時は false と未掃除ステージングを返す")
     updater.cancelDownload()
     check(updater.phase == .available(parsed), "ダウンロードキャンセル後に available へ戻る")
-    updater.waitForBackgroundCleanup(timeout: 5)
+    check(updater.waitForBackgroundCleanup(timeout: 5), "キャンセル後のワーカー掃除完了で true を返す")
     let afterCancel = try fm.contentsOfDirectory(atPath: UpdateInstaller.updatesDirectory(in: updaterStore).path)
     check(!afterCancel.contains(where: { $0.hasPrefix("staging-") }), "キャンセル時にワーカー完了後の一時フォルダを削除")
 
@@ -1016,14 +1183,23 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     updater.startUpdate()
     if case .readyToInstall(let kept) = updater.phase {
         check(
-            kept.release == parsed && updater.installBlockedReason != nil
+            kept.release == parsed && updater.installBlockedReason == InstallEligibility.notWritable.reason
                 && fm.fileExists(atPath: kept.stagingRoot.path) && restartRequests == 0,
             "一時的な権限不足でも readyToInstall とステージングを保持して理由を表示")
     } else {
         check(false, "一時的な権限不足で failed へ遷移して候補を失わない")
     }
-    // 権限回復後は再ダウンロードせずそのまま適用へ進める
+    // 別の不適格状態へ変わったら refreshEligibility で拒否理由を最新化する
+    mock.withLock { $0.eligibility = .readOnlyVolume }
+    updater.refreshEligibility()
+    check(
+        updater.installBlockedReason == InstallEligibility.readOnlyVolume.reason,
+        "適格性の再確認で不適格理由が別の状態へ変わった場合も拒否理由を同期")
+    // 適格に戻ったら refreshEligibility で拒否理由を消す
     mock.withLock { $0.eligibility = .eligible }
+    updater.refreshEligibility()
+    check(updater.installBlockedReason == nil, "適格回復後の再確認で拒否理由を消去")
+    // 権限回復後は再ダウンロードせずそのまま適用へ進める
     updater.startUpdate()
     check(
         updater.phase == .installing(parsed) && updater.installBlockedReason == nil

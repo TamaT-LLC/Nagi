@@ -483,6 +483,89 @@ enum UpdateNetwork {
     }
 }
 
+final class StagingHandoff: @unchecked Sendable {
+    private enum State {
+        case active
+        case delivered(URL, FileLock)
+        case claimed
+        case cancelled
+    }
+
+    private let lock = NSLock()
+    private let cleanupGroup: DispatchGroup
+    private var state: State = .active
+
+    init(cleanupGroup: DispatchGroup = DispatchGroup()) {
+        self.cleanupGroup = cleanupGroup
+    }
+
+    /// ワーカー成功時に所有権を保留状態へ移す。すでにキャンセル済みなら false を返し、ワーカー側で即時削除させる。
+    func deliver(stagingRoot: URL, ownerLock: FileLock) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .active = state else { return false }
+        state = .delivered(stagingRoot, ownerLock)
+        return true
+    }
+
+    /// MainActor 側で成功結果を引き取る。すでにキャンセルまたは破棄済みなら nil を返す。
+    func claim() -> FileLock? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .delivered(_, let ownerLock) = state else { return nil }
+        state = .claimed
+        return ownerLock
+    }
+
+    /// キャンセルや終了時に未引き取りの候補を同期的に削除し、所有ロックを解放する。
+    func cancelAndDiscardIfUnclaimed() {
+        let unclaimed: (URL, FileLock)?
+        lock.lock()
+        switch state {
+        case .active:
+            state = .cancelled
+            unclaimed = nil
+        case .delivered(let root, let ownerLock):
+            state = .cancelled
+            cleanupGroup.enter()
+            unclaimed = (root, ownerLock)
+        case .claimed, .cancelled:
+            unclaimed = nil
+        }
+        lock.unlock()
+        if let (root, ownerLock) = unclaimed {
+            defer { cleanupGroup.leave() }
+            try? FileManager.default.removeItem(at: root)
+            ownerLock.release()
+        }
+    }
+}
+
+final class InFlightStagingTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var roots: [URL] = []
+
+    func insert(_ url: URL) {
+        lock.lock()
+        if !roots.contains(where: { $0.path == url.path }) {
+            roots.append(url)
+        }
+        lock.unlock()
+    }
+
+    func remove(_ url: URL) {
+        lock.lock()
+        roots.removeAll { $0.path == url.path }
+        lock.unlock()
+    }
+
+    func all() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return roots
+    }
+}
+
 @MainActor
 final class AppUpdater: ObservableObject {
     enum Phase: Equatable {
@@ -537,11 +620,13 @@ final class AppUpdater: ObservableObject {
     private var activeTask: Task<Void, Never>?
     private var activeWorker: Task<Result<PreparedUpdate, Error>, Never>?
     private var activeCancelToken: CancelToken?
+    private var activeHandoff: StagingHandoff?
     private var activeStagingRoot: URL?
     private var preparedForInstall: PreparedUpdate?
     private var preparedOwnerLock: FileLock?
     private var autoRestartWhenReady = false
     private let workerCleanupGroup = DispatchGroup()
+    private let inFlightStaging = InFlightStagingTracker()
 
     init(
         storeDirectory: URL,
@@ -634,6 +719,8 @@ final class AppUpdater: ObservableObject {
         eligibility = eligibilityProvider()
         if eligibility.isEligible {
             installBlockedReason = nil
+        } else if installBlockedReason != nil {
+            installBlockedReason = eligibility.reason ?? "自動アップデートできません。"
         }
     }
 
@@ -718,28 +805,30 @@ final class AppUpdater: ObservableObject {
         readyBannerDismissed = false
         UpdateInstaller.cleanupOldStaging(in: storeDirectory)
         let stagingRoot: URL
+        let ownerLock: FileLock
         do {
-            stagingRoot = try UpdateInstaller.makeStagingRoot(in: storeDirectory)
+            let owned = try UpdateInstaller.makeOwnedStagingRoot(in: storeDirectory)
+            stagingRoot = owned.root
+            ownerLock = owned.lock
         } catch {
-            phase = .failed("アップデート用の一時フォルダを作成できませんでした。", release)
-            return
-        }
-        guard
-            let ownerLock = FileLock.acquireExclusiveNonBlocking(at: UpdateInstaller.ownerLockURL(in: stagingRoot))
-        else {
-            try? FileManager.default.removeItem(at: stagingRoot)
-            phase = .failed("アップデート用の一時フォルダを確保できませんでした。", release)
+            let reason =
+                (error as? LocalizedError)?.errorDescription
+                ?? "アップデート用の一時フォルダを作成できませんでした。"
+            phase = .failed(reason, release)
             return
         }
         let token = UUID()
         let cancelToken = CancelToken()
+        let cleanupGroup = workerCleanupGroup
+        let handoff = StagingHandoff(cleanupGroup: cleanupGroup)
+        let tracker = inFlightStaging
         operationID = token
         activeCancelToken = cancelToken
+        activeHandoff = handoff
         activeStagingRoot = stagingRoot
         autoRestartWhenReady = true
         phase = .downloading(release, received: 0, total: release.dmgSize)
         let preparer = prepareUpdate
-        let cleanupGroup = workerCleanupGroup
         let reportProgress: @Sendable (Int64, Int64) -> Void = { [weak self] received, total in
             Task { @MainActor in
                 guard let self, self.operationID == token,
@@ -758,13 +847,15 @@ final class AppUpdater: ObservableObject {
         }
         // マウント解除と失敗・キャンセル時の一時領域削除を MainActor に依存しないワーカー側で完結させる。
         cleanupGroup.enter()
+        tracker.insert(stagingRoot)
         let worker = Task.detached(priority: .userInitiated) { () -> Result<PreparedUpdate, Error> in
-            var keepOwnerLock = false
+            var handedOff = false
             defer {
-                if !keepOwnerLock {
+                if !handedOff {
                     try? FileManager.default.removeItem(at: stagingRoot)
                     ownerLock.release()
                 }
+                tracker.remove(stagingRoot)
                 cleanupGroup.leave()
             }
             do {
@@ -772,7 +863,10 @@ final class AppUpdater: ObservableObject {
                 if cancelToken.isCancelled || Task.isCancelled {
                     return .failure(UpdateError.cancelled)
                 }
-                keepOwnerLock = true
+                guard handoff.deliver(stagingRoot: stagingRoot, ownerLock: ownerLock) else {
+                    return .failure(UpdateError.cancelled)
+                }
+                handedOff = true
                 return .success(prepared)
             } catch {
                 return .failure(error)
@@ -785,23 +879,26 @@ final class AppUpdater: ObservableObject {
                     self.activeTask = nil
                     self.activeWorker = nil
                     self.activeCancelToken = nil
+                    self.activeHandoff = nil
                 }
             }
             let result = await withTaskCancellationHandler {
                 await worker.value
             } onCancel: {
                 cancelToken.cancel()
+                handoff.cancelAndDiscardIfUnclaimed()
                 worker.cancel()
             }
             switch result {
             case .success(let prepared):
-                guard let self, self.operationID == token, !cancelToken.isCancelled, !Task.isCancelled else {
-                    try? FileManager.default.removeItem(at: stagingRoot)
-                    ownerLock.release()
+                guard let self, self.operationID == token, !cancelToken.isCancelled, !Task.isCancelled,
+                    let claimedLock = handoff.claim()
+                else {
+                    handoff.cancelAndDiscardIfUnclaimed()
                     return
                 }
                 self.preparedOwnerLock?.release()
-                self.preparedOwnerLock = ownerLock
+                self.preparedOwnerLock = claimedLock
                 self.activeStagingRoot = nil
                 self.preparedForInstall = prepared
                 self.installBlockedReason = nil
@@ -822,6 +919,7 @@ final class AppUpdater: ObservableObject {
                     self.onUpdateReadyForManualRestart?(release)
                 }
             case .failure(let error):
+                handoff.cancelAndDiscardIfUnclaimed()
                 guard let self, self.operationID == token else { return }
                 self.activeStagingRoot = nil
                 self.autoRestartWhenReady = false
@@ -843,6 +941,8 @@ final class AppUpdater: ObservableObject {
         autoRestartWhenReady = false
         activeCancelToken?.cancel()
         activeCancelToken = nil
+        activeHandoff?.cancelAndDiscardIfUnclaimed()
+        activeHandoff = nil
         activeWorker?.cancel()
         activeWorker = nil
         activeTask?.cancel()
@@ -863,6 +963,12 @@ final class AppUpdater: ObservableObject {
         }
     }
 
+    func discardAbortedInstall(_ prepared: PreparedUpdate) {
+        try? FileManager.default.removeItem(at: prepared.stagingRoot)
+        preparedOwnerLock?.release()
+        preparedOwnerLock = nil
+    }
+
     func cancelPendingRestart() {
         guard case .installing = phase, let prepared = preparedForInstall else { return }
         installBlockedReason = nil
@@ -881,6 +987,8 @@ final class AppUpdater: ObservableObject {
         operationID = UUID()
         activeCancelToken?.cancel()
         activeCancelToken = nil
+        activeHandoff?.cancelAndDiscardIfUnclaimed()
+        activeHandoff = nil
         activeWorker?.cancel()
         activeWorker = nil
         activeTask?.cancel()
@@ -888,7 +996,21 @@ final class AppUpdater: ObservableObject {
         activeStagingRoot = nil
     }
 
-    nonisolated func waitForBackgroundCleanup(timeout: TimeInterval = 15) {
-        _ = workerCleanupGroup.wait(timeout: .now() + timeout)
+    nonisolated static let backgroundCleanupTimeout: TimeInterval = 55
+
+    @discardableResult
+    nonisolated func waitForBackgroundCleanup(timeout: TimeInterval = backgroundCleanupTimeout) -> Bool {
+        let waited = workerCleanupGroup.wait(timeout: .now() + timeout) == .success
+        return waited && pendingCleanupStagingRoots().isEmpty
+    }
+
+    nonisolated func pendingCleanupStagingRoots() -> [URL] {
+        var roots = inFlightStaging.all()
+        for mounted in ActiveCleanupRegistry.shared.activeStagingRoots(in: storeDirectory) {
+            if !roots.contains(where: { $0.path == mounted.path }) {
+                roots.append(mounted)
+            }
+        }
+        return roots
     }
 }

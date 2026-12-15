@@ -23,7 +23,7 @@ bool OnBeforeDownload(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDownloadItem> 
   CefRefPtr<Client> client = this;
   [panel beginSheetModalForWindow:window completionHandler:^(NSModalResponse result) {
     NSURL* target = panel.URL;
-    if (result != NSModalResponseOK || !target.isFileURL || !client->surface_ || !browser->IsValid()) return;
+    if (result != NSModalResponseOK || !target.isFileURL || !client->surface_ || quitting || !browser->IsValid()) return;
     client->transfers_[@(identifier)] = target.path;
     client->sendProgress(identifier, 0, 0, @"running");
     callback->Continue(target.path.UTF8String, false);

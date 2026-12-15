@@ -106,6 +106,8 @@ struct Download: Identifiable {
     private var lastAttempt = Date.distantPast
     private var stopped = false
     private var closeQueue: [UUID] = []
+    private var batchIDs = Set<UUID>()
+    private var batchTransferTabs = Set<UUID>()
     private var waitingForClose: UUID?
     private var pendingRemoval: UUID?
     private var finish: (() -> Void)?
@@ -338,6 +340,24 @@ struct Download: Identifiable {
         toast("ダウンロードの完了を待つか、キャンセルしてください")
     }
 
+    private func showTransferBlocked(interrupted: Set<UUID>) {
+        if let transfer = downloads.first(where: \.active),
+            let position = session.spaces.firstIndex(where: { $0.id == transfer.spaceID })
+        {
+            switchSpace(position)
+            panel = .downloads
+            toast("ダウンロードの完了を待つか、キャンセルしてください")
+            return
+        }
+        if let download = downloads.first(where: { interrupted.contains($0.tabID) }),
+            let position = session.spaces.firstIndex(where: { $0.id == download.spaceID })
+        {
+            switchSpace(position)
+            panel = .downloads
+        }
+        toast("終了処理中に開始されたダウンロードが中断されたため、処理を中止しました")
+    }
+
     func shutdown(forUpdate: Bool = false) {
         guard !stopped, !busy else {
             if forUpdate { updater.cancelPendingRestart() }
@@ -364,23 +384,37 @@ struct Download: Identifiable {
             updater.cancelPendingRestart()
         }
         restartAfterShutdown = forUpdate
+        batchTransferTabs.removeAll()
         exitVideo()
         busy = true
         CloseBrowserTools { [weak self] allowed in
             guard let self else { return }
-            guard allowed, self.transferring.isEmpty else {
-                let hasTransfer = !self.transferring.isEmpty
+            guard allowed, self.transferring.isEmpty, self.batchTransferTabs.isEmpty else {
+                let hasActive = !self.transferring.isEmpty
+                let interrupted = self.batchTransferTabs
                 self.cancelBatch()
-                if hasTransfer { self.showActiveTransfer() }
+                if hasActive {
+                    self.showActiveTransfer()
+                } else if !interrupted.isEmpty {
+                    self.showTransferBlocked(interrupted: interrupted)
+                }
                 return
             }
             self.closeAll(Set(self.pages.keys)) { [weak self] in
                 guard let self else { return }
-                guard self.transferring.isEmpty else {
+                guard self.transferring.isEmpty, self.batchTransferTabs.isEmpty else {
+                    let hasActive = !self.transferring.isEmpty
+                    let interrupted = self.batchTransferTabs
                     self.cancelBatch()
-                    self.showActiveTransfer()
+                    if hasActive {
+                        self.showActiveTransfer()
+                    } else {
+                        self.showTransferBlocked(interrupted: interrupted)
+                    }
                     return
                 }
+                self.batchIDs.removeAll()
+                self.batchTransferTabs.removeAll()
                 self.session.current.select(self.space.selected, now: Date())
                 self.pendingSave?.cancel()
                 self.save()
@@ -413,7 +447,9 @@ struct Download: Identifiable {
     }
 
     private func closeAll(_ ids: Set<UUID>, completion: @escaping () -> Void) {
+        if !busy { batchTransferTabs.removeAll() }
         busy = true
+        batchIDs = ids
         finish = completion
         closeQueue = ids.filter { $0 != tab?.id }
         if let active = tab?.id, ids.contains(active) { closeQueue.append(active) }
@@ -421,6 +457,12 @@ struct Download: Identifiable {
     }
 
     private func closeNext() {
+        if !batchTransferTabs.isDisjoint(with: batchIDs) {
+            let interrupted = batchTransferTabs.intersection(batchIDs)
+            cancelBatch()
+            showTransferBlocked(interrupted: interrupted)
+            return
+        }
         while let id = closeQueue.first {
             closeQueue.removeFirst()
             if transferring.contains(id) {
@@ -443,6 +485,8 @@ struct Download: Identifiable {
         waitingForClose = nil
         finish = nil
         closeQueue = []
+        batchIDs.removeAll()
+        batchTransferTabs.removeAll()
         busy = false
         if restartAfterShutdown {
             restartAfterShutdown = false
@@ -486,6 +530,7 @@ struct Download: Identifiable {
         closing.remove(id)
         closeSequence.finish(id)
         for index in downloads.indices where downloads[index].tabID == id && downloads[index].active {
+            if busy { batchTransferTabs.insert(id) }
             let previous = downloads[index].progress
             downloads[index].progress = .init(
                 number: previous.number, path: previous.path, received: previous.received,
@@ -558,6 +603,9 @@ struct Download: Identifiable {
             downloads[index].progress = change
         } else {
             downloads.insert(Download(spaceID: owner, tabID: id, progress: change), at: 0)
+        }
+        if busy, change.state == .running {
+            batchTransferTabs.insert(id)
         }
         if owner == space.id {
             if change.state == .done { toast("保存しました　" + URL(fileURLWithPath: change.path).lastPathComponent) }
@@ -1125,6 +1173,8 @@ extension Browser {
         endFind()
         closeAll(ids) { [weak self] in
             guard let self else { return }
+            self.batchIDs.removeAll()
+            self.batchTransferTabs.removeAll()
             self.feedCache.removeValue(forKey: self.space.id)
             self.session.shelve(now: Date())
             self.busy = false
@@ -1156,6 +1206,8 @@ extension Browser {
         }
         closeAll(ids) { [weak self] in
             guard let self else { return }
+            self.batchIDs.removeAll()
+            self.batchTransferTabs.removeAll()
             self.busy = false
             defer { self.display() }
             guard self.canCloseSpace(id) else { return }

@@ -89,8 +89,25 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         let complete = store.retryRemovals()
         model.begin()
         if !complete { model.toast("ゴミ箱に移せなかったスペースがあります。終了時に再試行します") }
-        let carriedLinks = UpdateInstaller.consumePendingLinks(in: store.directory)
-        if !carriedLinks.isEmpty { pendingLinks.insert(contentsOf: carriedLinks, at: 0) }
+        while true {
+            do {
+                let carriedLinks = try UpdateInstaller.consumePendingLinks(in: store.directory)
+                if !carriedLinks.isEmpty { pendingLinks.insert(contentsOf: carriedLinks, at: 0) }
+                break
+            } catch {
+                let detail =
+                    (error as? LocalizedError)?.errorDescription
+                    ?? "引き継いだ外部リンクを読み込めませんでした。"
+                let path = UpdateInstaller.pendingLinksURL(in: store.directory).path
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "引き継いだ外部リンクを読み込めませんでした"
+                alert.informativeText = detail + "\nファイルは削除せずに保持しています。\n" + path
+                alert.addButton(withTitle: "再試行")
+                alert.addButton(withTitle: "後で確認")
+                if alert.runModal() != .alertFirstButtonReturn { break }
+            }
+        }
         openPendingLinks()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(wake),
@@ -235,6 +252,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     var hasRemainingLinks: Bool { !pendingLinks.isEmpty }
+    var remainingLinks: [URL] { pendingLinks }
 
     func persistPendingLinks() throws {
         guard !pendingLinks.isEmpty else { return }
@@ -242,8 +260,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         pendingLinks.removeAll()
     }
 
+    func discardAbortedUpdate(_ prepared: PreparedUpdate) {
+        browser?.updater.discardAbortedInstall(prepared)
+    }
+
     func waitForUpdaterCleanup() {
-        browser?.updater.waitForBackgroundCleanup(timeout: 15)
+        guard let updater = browser?.updater else { return }
+        let completed = updater.waitForBackgroundCleanup()
+        if !completed {
+            for stagingRoot in updater.pendingCleanupStagingRoots() {
+                _ = UpdateInstaller.launchCleanupHelper(stagingRoot: stagingRoot)
+            }
+        }
     }
 
     private func menu(_ b: Browser) {
@@ -418,6 +446,20 @@ do { try store.prepare() } catch {
     fputs("Nagi の保存先を作成できません。\n", stderr)
     exit(1)
 }
+@MainActor
+private func makeUnsavedLinksAccessory(_ text: String) -> NSScrollView {
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 140))
+    scroll.hasVerticalScroller = true
+    scroll.borderType = .bezelBorder
+    let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 404, height: 140))
+    view.isEditable = false
+    view.isSelectable = true
+    view.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    view.string = text
+    scroll.documentView = view
+    return scroll
+}
+
 MainActor.assumeIsolated {
     let controller = Controller(store: store)
     if StartChromium(store.profiles.path, { controller.ready() }, { controller.quit() }) {
@@ -428,6 +470,7 @@ MainActor.assumeIsolated {
         controller.waitForUpdaterCleanup()
         if let prepared = controller.pendingUpdate {
             var linksSaved = true
+            var copied = false
             while controller.hasRemainingLinks {
                 do {
                     try controller.persistPendingLinks()
@@ -436,23 +479,55 @@ MainActor.assumeIsolated {
                     let detail =
                         (error as? LocalizedError)?.errorDescription
                         ?? "外部リンクを保存できませんでした。"
+                    let urls = controller.remainingLinks
+                    let allURLsText = urls.map(\.absoluteString).joined(separator: "\n")
+                    let previewText =
+                        allURLsText.count > 200_000
+                        ? String(allURLsText.prefix(200_000)) + "\n…（以下省略。「URL をコピー」で全件コピーできます）"
+                        : allURLsText
+                    NSApp.activate()
                     let alert = NSAlert()
                     alert.alertStyle = .warning
-                    alert.messageText = "外部リンクを保存できないため再起動を続行できません"
-                    alert.informativeText = detail
+                    alert.messageText = "外部リンク \(urls.count) 件を保存できないため再起動を続行できません"
+                    alert.informativeText =
+                        detail
+                        + (copied
+                            ? "\n未保存の URL をクリップボードにコピーしました。再試行するか、不要であれば破棄して中止できます。"
+                            : "\n下の未保存 URL をコピーして控えるか、空き容量や権限を確認して再試行してください。")
+                    alert.accessoryView = makeUnsavedLinksAccessory(previewText)
                     alert.addButton(withTitle: "再試行")
-                    alert.addButton(withTitle: "アップデートを中止")
-                    if alert.runModal() == .alertSecondButtonReturn {
-                        linksSaved = false
-                        UpdateInstaller.recordFailure(
-                            detail,
-                            to: UpdateInstaller.lastFailureURL(in: store.directory))
-                        break
+                    alert.addButton(withTitle: "URL をコピー")
+                    alert.addButton(withTitle: "破棄して中止")
+                    let response = alert.runModal()
+                    if response == .alertSecondButtonReturn {
+                        NSPasteboard.general.clearContents()
+                        if NSPasteboard.general.setString(allURLsText, forType: .string) {
+                            copied = true
+                        }
+                    } else if response == .alertThirdButtonReturn {
+                        let confirm = NSAlert()
+                        confirm.alertStyle = .critical
+                        confirm.messageText = "未保存の URL \(urls.count) 件を破棄しますか？"
+                        confirm.informativeText =
+                            copied
+                            ? "URL はクリップボードにコピー済みです。破棄してアップデートを中止し、元の Nagi を起動しますか？"
+                            : "これらの URL はまだコピーされていません。破棄すると復元できなくなります。本当にアップデートを中止しますか？"
+                        confirm.addButton(withTitle: "キャンセル")
+                        confirm.addButton(withTitle: "破棄して中止")
+                        if confirm.runModal() == .alertSecondButtonReturn {
+                            linksSaved = false
+                            UpdateInstaller.recordFailure(
+                                detail,
+                                to: UpdateInstaller.lastFailureURL(in: store.directory))
+                            break
+                        }
                     }
                 }
             }
             if !linksSaved {
+                controller.discardAbortedUpdate(prepared)
                 if !UpdateInstaller.relaunchApplication(at: Bundle.main.bundleURL, newInstance: true) {
+                    NSApp.activate()
                     let alert = NSAlert()
                     alert.alertStyle = .warning
                     alert.messageText = "アップデートを中止しました"
@@ -461,11 +536,13 @@ MainActor.assumeIsolated {
                     alert.runModal()
                 }
             } else if !UpdateInstaller.launchHelper(prepared: prepared, storeDirectory: store.directory) {
+                controller.discardAbortedUpdate(prepared)
                 let message = "アップデート用のプロセスを起動できませんでした。"
                 UpdateInstaller.recordFailure(
                     message,
                     to: UpdateInstaller.lastFailureURL(in: store.directory))
                 if !UpdateInstaller.relaunchApplication(at: Bundle.main.bundleURL, newInstance: true) {
+                    NSApp.activate()
                     let alert = NSAlert()
                     alert.alertStyle = .warning
                     alert.messageText = "アップデートを適用できませんでした"
