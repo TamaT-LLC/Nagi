@@ -65,7 +65,10 @@ struct SidebarReveal: Equatable {
         }
     }
 
-    mutating func setWindowActive(_ active: Bool) {
+    mutating func setWindowActive(_ active: Bool, pointer: CGPoint? = nil, in bounds: CGRect = .zero) {
+        if suppressedEdge, let pointer, !isInEdgeTrigger(pointer, in: bounds) {
+            suppressedEdge = false
+        }
         guard windowActive != active else { return }
         windowActive = active
         if !windowActive && !menuTracking {

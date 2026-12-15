@@ -200,11 +200,13 @@ final class SidebarHoverController {
             guard let self else { return }
             self.menuTrackingDepth = max(0, self.menuTrackingDepth - 1)
             if self.menuTrackingDepth == 0 {
+                let bounds = self.currentBounds()
+                let pointer = self.currentPointer()
                 if let window = self.window {
-                    self.reveal.setWindowActive(window.isKeyWindow && NSApp.isActive)
+                    self.reveal.setWindowActive(window.isKeyWindow && NSApp.isActive, pointer: pointer, in: bounds)
                 }
                 self.reveal.setBlocked(self.computeBlocked())
-                self.reveal.setMenuTracking(false, pointer: self.currentPointer(), in: self.currentBounds())
+                self.reveal.setMenuTracking(false, pointer: pointer, in: bounds)
                 self.sync()
             }
         }
@@ -255,7 +257,8 @@ final class SidebarHoverController {
 
     private func refreshWindowState() {
         guard let window else { return }
-        reveal.setWindowActive(window.isKeyWindow && NSApp.isActive)
+        reveal.setWindowActive(
+            window.isKeyWindow && NSApp.isActive, pointer: currentPointer(), in: currentBounds())
         reveal.setBlocked(computeBlocked())
         sync()
     }
@@ -279,7 +282,7 @@ final class SidebarHoverController {
             point.y >= bounds.minY, point.y <= bounds.maxY
         {
             if let window {
-                reveal.setWindowActive(window.isKeyWindow && NSApp.isActive)
+                reveal.setWindowActive(window.isKeyWindow && NSApp.isActive, pointer: point, in: bounds)
             }
             reveal.setBlocked(computeBlocked())
             reveal.pointerMoved(to: point, in: bounds, buttonsPressed: buttonsPressed)
@@ -297,9 +300,9 @@ final class SidebarHoverController {
         switch event.type {
         case .mouseMoved, .leftMouseDragged:
             if event.window === window {
-                reveal.setWindowActive(window.isKeyWindow && NSApp.isActive)
-                reveal.setBlocked(computeBlocked())
                 let point = hostView.convert(event.locationInWindow, from: nil)
+                reveal.setWindowActive(window.isKeyWindow && NSApp.isActive, pointer: point, in: bounds)
+                reveal.setBlocked(computeBlocked())
                 reveal.pointerMoved(to: point, in: bounds, buttonsPressed: buttonsPressed)
             } else if event.type == .mouseMoved && !reveal.menuTracking {
                 reveal.pointerExitedWindow(buttonsPressed: buttonsPressed)

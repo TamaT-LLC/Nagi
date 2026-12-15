@@ -131,6 +131,25 @@ func checkSidebarReveal(_ check: (Bool, String) -> Void) {
     reveal.pointerExitedWindow()
     check(!reveal.suppressedEdge, "ウインドウ外へ出るとエッジ抑制が解除される")
 
+    // 非アクティブ・再アクティブ時のエッジ抑制判定（ポインタが左端外・ウインドウ外なら解除、左端上なら維持）
+    reveal.pointerMoved(to: CGPoint(x: 2, y: 400), in: bounds, buttonsPressed: false)
+    reveal.fireTimer()
+    reveal.dismissPeek(pointer: CGPoint(x: 2, y: 400), in: bounds)
+    reveal.setWindowActive(false, pointer: CGPoint(x: 2, y: 400), in: bounds)
+    check(reveal.suppressedEdge, "左端上のまま非アクティブになっても抑制を維持する")
+    reveal.setWindowActive(true, pointer: CGPoint(x: 2, y: 400), in: bounds)
+    check(reveal.suppressedEdge, "左端上のまま復帰しただけでは抑制を維持する")
+    reveal.setWindowActive(false, pointer: CGPoint(x: 2, y: 400), in: bounds)
+    reveal.setWindowActive(true, pointer: CGPoint(x: -20, y: 400), in: bounds)
+    check(!reveal.suppressedEdge, "復帰時にポインタがウインドウ外なら抑制を解除する")
+    reveal.pointerMoved(to: CGPoint(x: 2, y: 400), in: bounds, buttonsPressed: false)
+    check(reveal.pendingTimer == .show, "抑制解除後の最初の左端ホバーで表示予約する")
+    reveal.fireTimer()
+    reveal.dismissPeek(pointer: CGPoint(x: 2, y: 400), in: bounds)
+    reveal.setWindowActive(false, pointer: CGPoint(x: 200, y: 400), in: bounds)
+    check(!reveal.suppressedEdge, "非アクティブ化時にポインタが左端外なら抑制を解除する")
+    reveal.setWindowActive(true, pointer: CGPoint(x: 200, y: 400), in: bounds)
+
     // ピーク中から固定表示へ切り替え
     reveal.pointerMoved(to: CGPoint(x: 2, y: 400), in: bounds, buttonsPressed: false)
     reveal.fireTimer()

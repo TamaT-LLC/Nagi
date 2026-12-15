@@ -96,11 +96,11 @@ struct Sidebar: View {
                 }
                 .sidebarItem(.feed)
                 .id(current.id)
-                .onChange(of: current.selected, initial: true) {
-                    reveal(current.selected, with: proxy)
+                .onChange(of: current.selected, initial: true) { oldValue, newValue in
+                    reveal(newValue, with: proxy, expand: oldValue != newValue)
                 }
                 .onChange(of: browser.movedTab?.request) {
-                    reveal(browser.movedTab?.id, with: proxy)
+                    reveal(browser.movedTab?.id, with: proxy, expand: true)
                 }
             }
             footer
@@ -121,9 +121,13 @@ struct Sidebar: View {
         .environment(\.colorScheme, .dark)
     }
 
-    private func reveal(_ id: UUID?, with proxy: ScrollViewProxy) {
+    private func reveal(_ id: UUID?, with proxy: ScrollViewProxy, expand: Bool) {
         guard let id, current.tabs.contains(where: { $0.id == id && $0.regular }) else { return }
-        browser.hiddenSidebarSections.remove("タブ")
+        if expand {
+            browser.hiddenSidebarSections.remove("タブ")
+        } else if browser.hiddenSidebarSections.contains("タブ") {
+            return
+        }
         DispatchQueue.main.async { proxy.scrollTo(id) }
     }
 
