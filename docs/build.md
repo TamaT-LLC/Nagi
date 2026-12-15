@@ -65,4 +65,4 @@ NAGI_SIGN_IDENTITY='<同じ開発者の署名 ID>' ./update-engine.sh --build
 | `Sources/Scenery.swift`、`Landscape.swift`、`QuickOpen.swift` | 新規タブの風景、時計、検索候補 |
 | `Sources/Pulls.swift`、`Engine.swift` | GitHub の PR 取得と CEF の更新確認 |
 | `Sources/Updater.swift`、`UpdateInstaller.swift` | GitHub Releases を使った Nagi 本体の更新確認、SHA-256・署名・公証検証、再起動置換 |
-| `Tests/Tests.swift`、`Tests/DefaultBrowserTests.swift`、`Tests/UpdaterTests.swift`、`Tests/FaviconTests.swift`、`Tests/SpaceRemovalTests.swift` | 外部通信を使わない 576 項目の確認 |
+| `Tests/Tests.swift`、`Tests/DefaultBrowserTests.swift`、`Tests/UpdaterTests.swift`、`Tests/FaviconTests.swift`、`Tests/SpaceRemovalTests.swift` | 外部通信を使わない 580 項目の確認 |

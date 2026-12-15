@@ -1049,6 +1049,57 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     try fm.removeItem(at: targetApp)
     try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
 
+    // 復元交換の後に別処理が targetApp を別版 (0.3.0) へ置き換えた場合、3 回目の交換で戻さず C を正規パスに維持する
+    let postRollbackReplaceAttempts = LockedState(0)
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            swapBundles: { first, second in
+                let count = postRollbackReplaceAttempts.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                let ok = portableSwapDirectories(first, second)
+                if count == 2 {
+                    // 復元交換の直後に別処理が正規パスへ 0.3.0 を配置した状況を模擬する
+                    try? fm.removeItem(at: second)
+                    try? fm.copyItem(at: externalApp, to: second)
+                }
+                return ok
+            },
+            relaunch: { _ in false })
+        check(false, "復元交換後の外部配置はエラーを返す")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(
+            !error.oldAppAvailable && error.message.contains(targetApp.path)
+                && error.message.contains(".Nagi.update-"),
+            "復元交換後に正規パスへ別版が置かれた場合は oldAppAvailable = false と両方の配置先を報告")
+    }
+    check(postRollbackReplaceAttempts.withLock { $0 } == 2, "復元交換後に正規パスへ別版が置かれた場合は 3 回目の交換を行わない")
+    let backupsAfterPostRollbackReplace = try fm.contentsOfDirectory(atPath: installDir.path).filter {
+        $0.hasPrefix(".Nagi.update-")
+    }
+    check(backupsAfterPostRollbackReplace.count == 1, "復元交換後の外部配置時も両方のアプリを保持")
+    let postRollbackTargetMarker = try String(
+        contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    let postRollbackBackupMarker = try String(
+        contentsOf: installDir.appendingPathComponent(backupsAfterPostRollbackReplace[0])
+            .appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    check(
+        postRollbackTargetMarker == "external-0.3.0" && postRollbackBackupMarker == "new-version",
+        "復元交換後に置かれた 0.3.0 を正規パスに残し、起動できなかった新版は退避先に残す")
+    for leftover in backupsAfterPostRollbackReplace {
+        try fm.removeItem(at: installDir.appendingPathComponent(leftover))
+    }
+    try fm.removeItem(at: targetApp)
+    try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
+
     // 新版の起動失敗かつ復元 swap も失敗した場合は旧版バックアップを消さずに保持する
     let swapAttempts = LockedState(0)
     do {

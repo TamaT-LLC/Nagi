@@ -1333,11 +1333,16 @@ enum UpdateInstaller {
             guard TargetSnapshot.capture(at: targetApp) == expectedCandidate else {
                 return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
             }
+            if let expectedRestored, TargetSnapshot.capture(at: incoming) != expectedRestored {
+                return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
+            }
             guard swapBundles(incoming, targetApp) else {
                 return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
             }
-            if TargetSnapshot.capture(at: incoming) == expectedCandidate {
-                if let expectedRestored, TargetSnapshot.capture(at: targetApp) == expectedRestored {
+            let afterIncoming = TargetSnapshot.capture(at: incoming)
+            let afterTarget = TargetSnapshot.capture(at: targetApp)
+            if afterIncoming == expectedCandidate {
+                if let expectedRestored, afterTarget == expectedRestored {
                     return ReplaceFailure(
                         message: restoredMessage + "（退避ファイル: \(incoming.lastPathComponent)）",
                         oldAppAvailable: true)
@@ -1346,12 +1351,19 @@ enum UpdateInstaller {
                     // 復元先のスナップショットを取得できなかった場合は両方を保持し、配置を報告する。
                     return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
                 }
-            }
-            // 交換の瞬間に別版が入り込んだり退避先が変わっていた場合は削除せず、元の配置へ戻す。
-            if swapBundles(incoming, targetApp) {
+                // 復元交換の後に別処理が targetApp を置き換えた場合、退避先が新版のままなら再交換せず保持する。
                 return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
             }
-            return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
+            // 復元交換の直前に targetApp が別版へ差し替わり、復元交換が targetApp へ旧版を戻した組だけ再交換で戻す。
+            if let expectedRestored, afterTarget == expectedRestored {
+                if swapBundles(incoming, targetApp) {
+                    return ReplaceFailure(
+                        message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
+                }
+                return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
+            }
+            // 正規パスと退避先の組が復元交換で作った状態と確認できない場合は移動せず両方の配置を報告する。
+            return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
         }
 
         // 交換直後に、実際に取り出された対象が検証前と同一か確認する。
