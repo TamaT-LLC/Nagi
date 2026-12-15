@@ -12,6 +12,7 @@ struct Checks {
         await checkDefaultBrowser(check)
         try checkFavicons(check)
         try checkSpaceRemoval(check)
+        checkSidebarReveal(check)
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let day = now.addingTimeInterval(-86400)
         func tab(_ n: Int, _ time: Date = Date(), pin: Bool = false) -> Tab {
