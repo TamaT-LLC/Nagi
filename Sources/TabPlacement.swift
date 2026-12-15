@@ -6,7 +6,7 @@ struct SidebarFrame: Equatable {
     enum Item: Equatable {
         case rail, outside, spaceStrip
         case space(UUID)
-        case pins, pinRows, feed, tabHeading
+        case pins, pinRows, feed, tabHeading, newTabButton
         case folder(String)
         case bookmarkRows
         case bookmarkFolder(String?)
@@ -48,6 +48,7 @@ struct SidebarFrame: Equatable {
             return frame
         }
         guard let feed = hits.first(where: { $0.item == .feed }) else { return nil }
+        if hits.contains(where: { $0.item == .newTabButton }) { return nil }
         if let row = hits.first(where: {
             switch $0.item {
             case .tab(_, false), .pull, .tabHeading: return true
