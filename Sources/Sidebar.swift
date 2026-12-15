@@ -25,15 +25,18 @@ struct IconButton: View {
 
 struct Sidebar: View {
     @ObservedObject var browser: Browser
-    @State private var hidden = Set<String>()
-    @State private var expanded = Set<String>()
+    var floating = false
     @State private var height: CGFloat = 720
     private var current: Space { browser.space }
     private var theme: Palette { current.palette }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
+                Color.clear.frame(width: 72, height: 45).background(DragRegion())
+                IconButton("sidebar.left", floating ? "サイドバーを固定表示  ⌘S" : "サイドバーを隠す  ⌘S") {
+                    browser.toggleSidebar()
+                }
                 Spacer().frame(height: 45).background(DragRegion())
                 if current.github {
                     if browser.fetching {
@@ -48,7 +51,7 @@ struct Sidebar: View {
                     }
                 }
                 IconButton("slider.horizontal.3", "スペースの設定  ⌘,") { browser.panel = .editSpace }
-            }.padding(.trailing, 12).frame(height: 49)
+            }.padding(.horizontal, 12).frame(height: 49)
             Button {
                 browser.panel = .spaces
             } label: {
@@ -73,27 +76,14 @@ struct Sidebar: View {
                 .bottom, 10)
             BookmarkTree(browser: browser, height: height).id(current.id)
                 .padding(.horizontal, 12).padding(.bottom, 8)
-            Button {
-                browser.newTab()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "plus").font(.system(size: 14, weight: .medium))
-                    Text("新しいタブ").font(.system(size: 13, weight: .medium))
-                    Spacer()
-                    Text("⌘ T").font(.system(size: 11, weight: .medium)).opacity(0.7)
-                }.padding(.horizontal, 12).frame(height: 36)
-                    .background(.white.opacity(0.115), in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.07)))
-                    .contentShape(Rectangle())
-            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 10)
+            Rectangle().fill(.white.opacity(0.11)).frame(height: 1).padding(.horizontal, 14)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         if current.github { pulls }
                         let normal = current.tabs.filter(\.regular)
-                        section("タブ", "square.on.square", normal.count)
-                            .sidebarItem(.tabHeading)
-                        if !hidden.contains("タブ") {
+                        tabSection(normal.count)
+                        if !browser.hiddenSidebarSections.contains("タブ") {
                             tabs(normal)
                             if normal.isEmpty {
                                 Text(current.tabs.isEmpty ? "開いているタブはありません" : "通常タブはありません").font(.system(size: 12))
@@ -106,16 +96,16 @@ struct Sidebar: View {
                 }
                 .sidebarItem(.feed)
                 .id(current.id)
-                .onChange(of: current.selected, initial: true) {
-                    reveal(current.selected, with: proxy)
+                .onChange(of: current.selected, initial: true) { oldValue, newValue in
+                    reveal(newValue, with: proxy, expand: oldValue != newValue)
                 }
                 .onChange(of: browser.movedTab?.request) {
-                    reveal(browser.movedTab?.id, with: proxy)
+                    reveal(browser.movedTab?.id, with: proxy, expand: true)
                 }
             }
             footer
         }
-        .frame(width: 268)
+        .frame(width: SidebarReveal.sidebarWidth)
         .onGeometryChange(for: CGFloat.self) {
             $0.size.height
         } action: {
@@ -129,15 +119,15 @@ struct Sidebar: View {
         )
         .foregroundStyle(.white.opacity(0.94))
         .environment(\.colorScheme, .dark)
-        .onChange(of: current.id) {
-            hidden.removeAll()
-            expanded.removeAll()
-        }
     }
 
-    private func reveal(_ id: UUID?, with proxy: ScrollViewProxy) {
+    private func reveal(_ id: UUID?, with proxy: ScrollViewProxy, expand: Bool) {
         guard let id, current.tabs.contains(where: { $0.id == id && $0.regular }) else { return }
-        hidden.remove("タブ")
+        if expand {
+            browser.hiddenSidebarSections.remove("タブ")
+        } else if browser.hiddenSidebarSections.contains("タブ") {
+            return
+        }
         DispatchQueue.main.async { proxy.scrollTo(id) }
     }
 
@@ -147,12 +137,39 @@ struct Sidebar: View {
     }
 
     private func toggle(_ key: String) {
-        if hidden.contains(key) { hidden.remove(key) } else { hidden.insert(key) }
+        if browser.hiddenSidebarSections.contains(key) {
+            browser.hiddenSidebarSections.remove(key)
+        } else {
+            browser.hiddenSidebarSections.insert(key)
+        }
     }
 
     private func chevron(_ key: String) -> some View {
-        Image(systemName: hidden.contains(key) ? "chevron.right" : "chevron.down")
+        Image(systemName: browser.hiddenSidebarSections.contains(key) ? "chevron.right" : "chevron.down")
             .font(.system(size: 9, weight: .semibold)).frame(width: 12)
+    }
+
+    private func tabSection(_ count: Int) -> some View {
+        HStack(spacing: 3) {
+            Button {
+                toggle("タブ")
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "square.on.square").frame(width: 14)
+                    Text("タブ")
+                    Text(String(count)).monospacedDigit().padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.white.opacity(0.09), in: Capsule())
+                    chevron("タブ")
+                    Spacer(minLength: 0)
+                }.padding(.leading, 9).frame(height: 29).contentShape(Rectangle())
+            }.buttonStyle(.plain).sidebarItem(.tabHeading)
+            IconButton("plus", "新しいタブ  ⌘T", size: 23) {
+                browser.hiddenSidebarSections.remove("タブ")
+                browser.newTab()
+            }.sidebarItem(.newTabButton)
+        }
+        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.78))
+        .padding(.trailing, 2).padding(.top, 9)
     }
 
     private func section(_ label: String, _ icon: String, _ count: Int) -> some View {
@@ -189,14 +206,14 @@ struct Sidebar: View {
 
     @ViewBuilder private func pullGroup(_ label: String, _ symbol: String, _ items: [Pull]) -> some View {
         section(label, symbol, items.count)
-        if !hidden.contains(label) {
+        if !browser.hiddenSidebarSections.contains(label) {
             if items.isEmpty && browser.githubError == nil {
                 Text(browser.fetching ? "読み込み中…" : "該当する PR はありません")
                     .foregroundStyle(.white.opacity(0.54)).font(.caption).padding(.leading, 10).padding(
                         .vertical, 5)
             }
             let limit = label == "自分の PR" ? 3 : 2
-            ForEach(items.prefix(expanded.contains(label) ? items.count : limit)) { pull in
+            ForEach(items.prefix(browser.expandedPullGroups.contains(label) ? items.count : limit)) { pull in
                 PullLine(
                     pull: pull, selected: current.selected != nil && current.matches(pull.url) == current.selected,
                     accent: theme.accent
@@ -212,8 +229,12 @@ struct Sidebar: View {
                 }
             }
             if items.count > limit {
-                Button(expanded.contains(label) ? "折りたたむ" : "ほか \(items.count-limit) 件を表示") {
-                    if expanded.contains(label) { expanded.remove(label) } else { expanded.insert(label) }
+                Button(browser.expandedPullGroups.contains(label) ? "折りたたむ" : "ほか \(items.count-limit) 件を表示") {
+                    if browser.expandedPullGroups.contains(label) {
+                        browser.expandedPullGroups.remove(label)
+                    } else {
+                        browser.expandedPullGroups.insert(label)
+                    }
                 }.font(.system(size: 11, weight: .medium)).buttonStyle(.plain).foregroundStyle(theme.accent)
                     .padding(.leading, 33).padding(.vertical, 4)
             }

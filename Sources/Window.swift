@@ -134,11 +134,23 @@ struct PageControls<Model: PageNavigation, Accessories: View>: View {
 private struct NavigationBar: View {
     @ObservedObject var browser: Browser
     @ObservedObject var defaultBrowser: DefaultBrowser
+    @ObservedObject var updater: AppUpdater
     var address: String { browser.tab?.address ?? "" }
+    private var showUpdateDot: Bool {
+        updater.hasUpdate || (browser.isDevelopmentBuild && browser.available != nil)
+    }
+    private var aboutMenuTitle: String {
+        if case .readyToInstall = updater.phase { return "Nagi について ・ 再起動して適用" }
+        if updater.hasUpdate { return "Nagi について ・ アップデートあり" }
+        if browser.isDevelopmentBuild && browser.available != nil { return "Nagi について ・ Chromium 更新あり" }
+        return "Nagi について"
+    }
     var body: some View {
         HStack(spacing: 4) {
-            if !browser.sidebar { Color.clear.frame(width: 72) }
-            IconButton("sidebar.left", "サイドバーを切り替える  ⌘S") { browser.sidebar.toggle() }
+            if !browser.sidebar {
+                Color.clear.frame(width: 72, height: 45).background(DragRegion())
+                IconButton("sidebar.left", "サイドバーを表示  ⌘S") { browser.toggleSidebar() }
+            }
             PageControls(browser: browser, homeRequest: browser.homeRequest, spaceID: browser.space.id) {
                 if let item = browser.tab {
                     let saved = browser.space.bookmark(at: item.address) != nil
@@ -181,11 +193,11 @@ private struct NavigationBar: View {
                 Button("スペースの設定") { browser.panel = .editSpace }
                 Button(defaultBrowser.menuTitle) { browser.makeDefaultBrowser() }.disabled(
                     !defaultBrowser.canRequest)
-                Button(browser.available == nil ? "Nagi について" : "Nagi について ・ 更新あり") { browser.panel = .about }
+                Button(aboutMenuTitle) { browser.panel = .about }
             } label: {
                 Image(systemName: "ellipsis").frame(width: 26, height: 26).contentShape(Rectangle())
                     .overlay(alignment: .topTrailing) {
-                        if browser.available != nil { Circle().fill(.orange).frame(width: 7, height: 7) }
+                        if showUpdateDot { Circle().fill(.orange).frame(width: 7, height: 7) }
                     }
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("その他")
         }.font(.system(size: 13)).padding(.horizontal, 12).frame(height: 49)
@@ -215,16 +227,70 @@ struct FindBar<Model: PageNavigation>: View {
     func step(_ forward: Bool) { browser.page?.findText(browser.findText, forward: forward, next: true) }
 }
 
+private struct UpdateFailureBanner: View {
+    @ObservedObject var updater: AppUpdater
+    let openAbout: () -> Void
+
+    var body: some View {
+        if let message = updater.previousInstallError {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                Text("前回のアップデートを適用できませんでした：\(message)")
+                    .font(.callout).lineLimit(2)
+                Spacer(minLength: 0)
+                Button("詳細") { openAbout() }.controlSize(.small)
+                IconButton("xmark", "通知を閉じる", size: 22) { updater.dismissPreviousInstallError() }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(.orange.opacity(0.2))
+        }
+    }
+}
+
+private struct UpdateReadyBanner: View {
+    @ObservedObject var updater: AppUpdater
+    let openAbout: () -> Void
+
+    var body: some View {
+        if !updater.readyBannerDismissed, case .readyToInstall(let prepared) = updater.phase {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(.tint)
+                    Text("Nagi \(prepared.release.version.raw) の準備が完了しました")
+                        .font(.callout).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Button("再起動して適用") { updater.startUpdate() }.controlSize(.small)
+                    Button("詳細") { openAbout() }.controlSize(.small)
+                    IconButton("xmark", "通知を閉じる", size: 22) { updater.dismissReadyBanner() }
+                }
+                if let blocked = updater.installBlockedReason {
+                    Text(blocked).font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.14))
+        }
+    }
+}
+
 struct BrowserWindow: View {
     @ObservedObject var browser: Browser
     var body: some View {
         HStack(spacing: 0) {
-            if browser.sidebar && !browser.fullScreen { Sidebar(browser: browser) }
+            if browser.sidebar && !browser.fullScreen {
+                Sidebar(browser: browser)
+                    .transition(.move(edge: .leading))
+                    .zIndex(1)
+            }
             VStack(spacing: 0) {
                 if !browser.fullScreen {
-                    NavigationBar(browser: browser, defaultBrowser: browser.defaultBrowser)
+                    NavigationBar(
+                        browser: browser, defaultBrowser: browser.defaultBrowser, updater: browser.updater)
                     if browser.showFind { FindBar(browser: browser) }
                 }
+                UpdateFailureBanner(updater: browser.updater) { browser.panel = .about }
+                UpdateReadyBanner(updater: browser.updater) { browser.panel = .about }
                 if !browser.failure.isEmpty || !browser.message.isEmpty {
                     Text(browser.failure.isEmpty ? browser.message : browser.failure)
                         .font(.callout).frame(maxWidth: .infinity).padding(.vertical, 7)
@@ -241,6 +307,7 @@ struct BrowserWindow: View {
                 }
             }
         }
+        .animation(browser.animateSidebarTransition ? .easeOut(duration: 0.2) : nil, value: browser.sidebar)
         .ignoresSafeArea().disabled(browser.busy)
         .sheet(item: $browser.panel) { panel in
             switch panel {
