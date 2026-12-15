@@ -14,7 +14,30 @@ open dist/Nagi.app
 
 署名を明示しない開発ビルドはアドホック署名です。識別子に `.development` を付け、`Nagi/Development/` と `Nagi Dev Safe Storage` を使用します。再ビルド時にキーチェーンから再確認を求められることがあります。開発ビルドでは本番用プロファイルを使用しないでください。
 
-`NAGI_BUILD_DIR` でキャッシュ先を、`NAGI_OUT_DIR` で出力先を変更できます。ビルド先の Nagi が実行中なら終了してからビルドしてください。インストール済みアプリやデータを入れ替える処理はありません。
+`NAGI_BUILD_DIR` でキャッシュ先を、`NAGI_OUT_DIR` で出力先を変更できます。手元でビルドした CEF 標準配布ディレクトリを使う場合は `NAGI_CEF_DIR` で指定できます。ビルド先の Nagi が実行中なら終了してからビルドしてください。インストール済みアプリやデータを入れ替える処理はありません。
+
+## H.264 / AAC 動画に対応した手元ビルド
+
+CEF の公式配布バイナリは特許ライセンスの関係で `proprietary_codecs=false` のため、配布版では X などの H.264 / AAC 動画を再生できません。自分の Mac で使う手元ビルドを対応させたい場合は、`build-cef.sh` で `Engine.lock` と同じ版の CEF を `proprietary_codecs=true` / `ffmpeg_branding=Chrome` でビルドし、`NAGI_CEF_DIR` で差し替えて Nagi をビルドします。
+
+前提として、フル版の Xcode（Command Line Tools のみ不可）、200GB 以上の空き容量、および数時間のビルド時間が必要です。作業パスに空白を含めることはできません。
+
+```bash
+# 対象バージョンと実行コマンドを事前確認
+./build-cef.sh --dry-run
+
+# H.264 / AAC 有効版の CEF を手元ビルド（時間がかかります）
+./build-cef.sh
+
+# 生成された CEF を使って Nagi をビルド
+NAGI_ENGINE_LOCK= NAGI_CEF_DIR=".build/cef-src/chromium_git/chromium/src/cef/binary_distrib/nagi_macosarm64_proprietary" ./build.sh
+open dist/Nagi.app
+```
+
+- 作業先を変えたい場合は `NAGI_CEF_WORK_DIR` を指定します（既定は `.build/cef-src`）。
+- 手元でのリンク時間を短縮したい場合は、`NAGI_CEF_GN_DEFINES="is_official_build=true proprietary_codecs=true ffmpeg_branding=Chrome use_thin_lto=false"` のように上書きできます。
+- 途中で中断しても同じコマンドを再実行できます（同期・フックの未完了時は同期からやり直し、完了後のコンパイル中断時は増分ビルドで再開します）。
+- **公開配布時の注意**: H.264 / AAC を有効にしたバイナリを第三者へ公開配布する場合は、関連する特許ライセンス条件を確認してください。Nagi の公式リリース版は引き続き公式 CEF バイナリを使用します。
 
 ## テストと CI
 

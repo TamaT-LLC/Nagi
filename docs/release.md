@@ -22,6 +22,7 @@ out="$PWD/dist/release"
 app="$out/Nagi.app"
 dmg="$out/Nagi-$version-macos-arm64.dmg"
 export NAGI_SIGN_IDENTITY
+unset NAGI_CEF_DIR
 NAGI_OUT_DIR="$out" ./build.sh
 codesign --verify --deep --strict --verbose=2 "$app"
 codesign -dv --verbose=4 "$app"
