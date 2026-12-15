@@ -57,9 +57,9 @@ gn_defines="${NAGI_CEF_GN_DEFINES:-is_official_build=true proprietary_codecs=tru
 distrib_subdir="nagi_macosarm64_proprietary"
 automate_url="https://raw.githubusercontent.com/chromiumembedded/cef/$checkout/tools/automate/automate-git.py"
 
-build_args() {
+build_common_args() {
   local root="$1"
-  args=(
+  common_args=(
     "--download-dir=$root/chromium_git"
     "--depot-tools-dir=$root/depot_tools"
     "--url=https://github.com/chromiumembedded/cef.git"
@@ -67,7 +67,6 @@ build_args() {
     "--checkout=$checkout"
     "--arm64-build"
     "--with-pgo-profiles"
-    "--force-build"
     "--no-debug-build"
     "--no-debug-tests"
     "--no-release-tests"
@@ -79,15 +78,18 @@ build_args() {
 }
 
 if [[ "$mode" == "dry-run" ]]; then
-  build_args "$work_raw"
+  build_common_args "$work_raw"
   output="$work_raw/chromium_git/chromium/src/cef/binary_distrib/$distrib_subdir"
   echo "CEF バージョン: $version"
   echo "ブランチ / コミット: $branch / $checkout"
   echo "GN_DEFINES: $gn_defines"
   echo "automate-git.py: $automate_url"
   echo "出力先: $output"
-  printf 'コマンド: python3 %q' "$work_raw/automate/automate-git.py"
-  printf ' %q' "${args[@]}"
+  printf '同期コマンド（未完了時のみ）: python3 %q' "$work_raw/automate/automate-git.py"
+  printf ' %q' "${common_args[@]}" --force-update --no-build --no-distrib
+  printf '\n'
+  printf 'ビルドコマンド: python3 %q' "$work_raw/automate/automate-git.py"
+  printf ' %q' "${common_args[@]}" --no-update --force-build
   printf '\n'
   exit 0
 fi
@@ -116,10 +118,21 @@ automate_script="$work/automate/automate-git.py"
 curl --fail --location --proto '=https' --proto-redir '=https' --retry 3 \
   "$automate_url" -o "$automate_script"
 
-build_args "$work"
+build_common_args "$work"
 output="$work/chromium_git/chromium/src/cef/binary_distrib/$distrib_subdir"
+sync_stamp="$work/.synced-$version"
+cef_gn="$work/chromium_git/chromium/src/cef/BUILD.gn"
 export GN_DEFINES="$gn_defines"
-python3 "$automate_script" "${args[@]}"
+
+# 依存同期と gclient runhooks の完了をスタンプで管理し、途中中断後の再実行でも
+# 未完了の同期・フックを確実に完了させたうえで、コンパイル再開時は増分成果物を維持する。
+if [[ ! -f "$sync_stamp" || ! -f "$cef_gn" || ! -d "$work/depot_tools" ]]; then
+  rm -f "$work"/.synced-*
+  python3 "$automate_script" "${common_args[@]}" --force-update --no-build --no-distrib
+  printf '%s\n' "$version" > "$sync_stamp"
+fi
+
+python3 "$automate_script" "${common_args[@]}" --no-update --force-build
 
 [[ -f "$output/include/cef_version.h" && -d "$output/Release/Chromium Embedded Framework.framework" ]] || {
   echo "ビルド成果物が見つかりませんでした: $output" >&2

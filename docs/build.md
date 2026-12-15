@@ -30,13 +30,13 @@ CEF の公式配布バイナリは特許ライセンスの関係で `proprietary
 ./build-cef.sh
 
 # 生成された CEF を使って Nagi をビルド
-NAGI_CEF_DIR=".build/cef-src/chromium_git/chromium/src/cef/binary_distrib/nagi_macosarm64_proprietary" ./build.sh
+NAGI_ENGINE_LOCK= NAGI_CEF_DIR=".build/cef-src/chromium_git/chromium/src/cef/binary_distrib/nagi_macosarm64_proprietary" ./build.sh
 open dist/Nagi.app
 ```
 
 - 作業先を変えたい場合は `NAGI_CEF_WORK_DIR` を指定します（既定は `.build/cef-src`）。
 - 手元でのリンク時間を短縮したい場合は、`NAGI_CEF_GN_DEFINES="is_official_build=true proprietary_codecs=true ffmpeg_branding=Chrome use_thin_lto=false"` のように上書きできます。
-- 途中で中断しても、同じコマンドを再実行すれば増分ビルドで再開できます。
+- 途中で中断しても同じコマンドを再実行できます（同期・フックの未完了時は同期からやり直し、完了後のコンパイル中断時は増分ビルドで再開します）。
 - **公開配布時の注意**: H.264 / AAC を有効にしたバイナリを第三者へ公開配布する場合は、関連する特許ライセンス条件を確認してください。Nagi の公式リリース版は引き続き公式 CEF バイナリを使用します。
 
 ## テストと CI
