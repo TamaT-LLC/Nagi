@@ -95,47 +95,66 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 if !carriedLinks.isEmpty { pendingLinks.insert(contentsOf: carriedLinks, at: 0) }
                 break
             } catch {
+                let pendingError = error as? PendingLinksError
                 let detail =
                     (error as? LocalizedError)?.errorDescription
                     ?? "引き継いだ外部リンクを読み込めませんでした。"
                 let path = UpdateInstaller.pendingLinksURL(in: store.directory).path
                 let alert = NSAlert()
                 alert.alertStyle = .warning
-                alert.messageText = "引き継いだ外部リンクを読み込めませんでした"
-                alert.informativeText =
-                    detail
-                    + "\nファイルは削除せずに保持しています。「別名で保全して続行」を選ぶと元のファイルを残したまま今後のアップデートを再開できます。\n"
-                    + path
-                alert.addButton(withTitle: "再試行")
-                alert.addButton(withTitle: "別名で保全して続行")
-                alert.addButton(withTitle: "後で確認")
-                let response = alert.runModal()
-                if response == .alertFirstButtonReturn {
-                    continue
-                }
-                if response == .alertSecondButtonReturn {
-                    do {
-                        let backup = try UpdateInstaller.quarantineDamagedPendingLinks(in: store.directory)
-                        let info = NSAlert()
-                        info.alertStyle = .informational
-                        info.messageText = "破損したファイルを別名で保全しました"
-                        info.informativeText = "元のファイルは次の場所に残しています。\n" + backup.path
-                        info.addButton(withTitle: "閉じる")
-                        info.runModal()
-                        break
-                    } catch {
-                        let moveError = NSAlert()
-                        moveError.alertStyle = .warning
-                        moveError.messageText = "別名で保全できませんでした"
-                        moveError.informativeText =
-                            (error as? LocalizedError)?.errorDescription
-                            ?? "ファイルを移動できませんでした。権限を確認して再試行してください。"
-                        moveError.addButton(withTitle: "閉じる")
-                        moveError.runModal()
-                        continue
+                if case .damaged = pendingError {
+                    alert.messageText = "引き継いだ外部リンクを読み込めませんでした"
+                    alert.informativeText =
+                        detail
+                        + "\nファイルは削除せずに保持しています。「別名で保全して続行」を選ぶと元のファイルを残したまま今後のアップデートを再開できます。\n"
+                        + path
+                    alert.addButton(withTitle: "再試行")
+                    alert.addButton(withTitle: "別名で保全して続行")
+                    alert.addButton(withTitle: "後で確認")
+                    let response = alert.runModal()
+                    if response == .alertFirstButtonReturn { continue }
+                    if response == .alertSecondButtonReturn {
+                        do {
+                            let backup = try UpdateInstaller.quarantineDamagedPendingLinks(in: store.directory)
+                            let info = NSAlert()
+                            info.alertStyle = .informational
+                            info.messageText = "破損したファイルを別名で保全しました"
+                            info.informativeText = "元のファイルは次の場所に残しています。\n" + backup.path
+                            info.addButton(withTitle: "閉じる")
+                            info.runModal()
+                            break
+                        } catch {
+                            let moveError = NSAlert()
+                            moveError.alertStyle = .warning
+                            moveError.messageText = "別名で保全できませんでした"
+                            moveError.informativeText =
+                                (error as? LocalizedError)?.errorDescription
+                                ?? "ファイルを移動できませんでした。権限を確認して再試行してください。"
+                            moveError.addButton(withTitle: "閉じる")
+                            moveError.runModal()
+                            continue
+                        }
                     }
+                    break
+                } else {
+                    alert.messageText =
+                        pendingError.map {
+                            if case .removalFailed = $0 { return "引き継いだ外部リンクファイルを削除できませんでした" }
+                            return "引き継いだ外部リンクを読み込めませんでした"
+                        } ?? "引き継いだ外部リンクを読み込めませんでした"
+                    let guidance =
+                        pendingError.map {
+                            if case .removalFailed = $0 {
+                                return "URL は正常に読み取れましたが、重複して開くのを防ぐため元ファイルを削除できませんでした。保存先のアクセス権を確認して「再試行」してください。"
+                            }
+                            return "ファイルは削除せずに保持しています。アクセス権を確認して「再試行」してください。"
+                        } ?? "ファイルは削除せずに保持しています。"
+                    alert.informativeText = detail + "\n" + guidance + "\n" + path
+                    alert.addButton(withTitle: "再試行")
+                    alert.addButton(withTitle: "後で確認")
+                    if alert.runModal() == .alertFirstButtonReturn { continue }
+                    break
                 }
-                break
             }
         }
         openPendingLinks()

@@ -535,7 +535,7 @@ final class StagingHandoff: @unchecked Sendable {
         lock.unlock()
         if let (root, ownerLock) = unclaimed {
             defer { cleanupGroup.leave() }
-            try? FileManager.default.removeItem(at: root)
+            _ = UpdateInstaller.removeOwnedStagingIfUnmounted(root, detachIfNeeded: false)
             ownerLock.release()
         }
     }
@@ -856,7 +856,7 @@ final class AppUpdater: ObservableObject {
             defer {
                 if !handedOff {
                     if let root = stagingRoot {
-                        try? FileManager.default.removeItem(at: root)
+                        _ = UpdateInstaller.removeOwnedStagingIfUnmounted(root)
                     }
                     ownerLock?.release()
                 }
@@ -978,7 +978,17 @@ final class AppUpdater: ObservableObject {
         if case .readyToInstall(let prepared) = phase {
             preparedOwnerLock?.release()
             preparedOwnerLock = nil
-            _ = UpdateInstaller.detachAndRemoveUnownedStaging(prepared.stagingRoot)
+            let removed = UpdateInstaller.detachAndRemoveUnownedStaging(
+                prepared.stagingRoot, detachIfNeeded: false)
+            if !removed {
+                let root = prepared.stagingRoot
+                let cleanupGroup = workerCleanupGroup
+                cleanupGroup.enter()
+                Task.detached(priority: .utility) {
+                    defer { cleanupGroup.leave() }
+                    _ = UpdateInstaller.detachAndRemoveUnownedStaging(root)
+                }
+            }
             preparedForInstall = nil
             installBlockedReason = nil
             readyBannerDismissed = false

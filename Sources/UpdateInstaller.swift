@@ -645,6 +645,30 @@ struct TargetSnapshot: Equatable {
     }
 }
 
+struct DirectoryIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+
+    static func capture(at url: URL) -> DirectoryIdentity? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        return DirectoryIdentity(device: st.st_dev, inode: st.st_ino)
+    }
+}
+
+enum PendingLinksError: LocalizedError, Equatable {
+    case unreadable(String)
+    case damaged(String)
+    case removalFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unreadable(let message), .damaged(let message), .removalFailed(let message):
+            return message
+        }
+    }
+}
+
 final class ActiveCleanupRegistry: @unchecked Sendable {
     static let shared = ActiveCleanupRegistry()
     private let lock = NSLock()
@@ -661,6 +685,13 @@ final class ActiveCleanupRegistry: @unchecked Sendable {
     func unregister(_ id: UUID) {
         lock.lock()
         entries.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func unregister(stagingRoot: URL) {
+        let target = stagingRoot.standardizedFileURL.path
+        lock.lock()
+        entries = entries.filter { $0.value.standardizedFileURL.path != target }
         lock.unlock()
     }
 
@@ -764,24 +795,24 @@ enum UpdateInstaller {
         case .notFound:
             return []
         case .notRegularFile:
-            throw UpdateError.installFailed("保留中の URL ファイルが不正なため読み込めませんでした。")
+            throw PendingLinksError.damaged("保留中の URL ファイルが不正なため読み込めませんでした。")
         case .tooLarge:
-            throw UpdateError.installFailed("保留中の URL ファイルが上限サイズを超えているため読み込めませんでした。")
+            throw PendingLinksError.damaged("保留中の URL ファイルが上限サイズを超えているため読み込めませんでした。")
         case .readFailed:
-            throw UpdateError.installFailed("保留中の URL ファイルを読み取れませんでした。")
+            throw PendingLinksError.unreadable("保留中の URL ファイルを読み取れませんでした。")
         case .success(let data):
             let strings: [String]
             do {
                 strings = try JSONDecoder().decode([String].self, from: data)
             } catch {
-                throw UpdateError.installFailed("保留中の URL ファイルの形式が正しくないため読み込めませんでした。")
+                throw PendingLinksError.damaged("保留中の URL ファイルの形式が正しくないため読み込めませんでした。")
             }
             let urls = strings.compactMap { Address.web($0) }
             // 正常に削除できた場合だけ URL を返し、削除失敗時は重複起動を防ぐためエラーとする。
             do {
                 try FileManager.default.removeItem(at: file)
             } catch {
-                throw UpdateError.installFailed("保留中の URL ファイルを削除できなかったため読み込めませんでした。")
+                throw PendingLinksError.removalFailed("保留中の URL ファイルを削除できなかったため読み込めませんでした。")
             }
             return urls
         }
@@ -842,18 +873,17 @@ enum UpdateInstaller {
         return (staging, lock)
     }
 
+    /// 所有ロックまたはヘルパーロックを保持した状態で、mount が未解除でないことを確認してからステージングを削除する。
     @discardableResult
-    static func detachAndRemoveUnownedStaging(_ stagingRoot: URL) -> Bool {
+    static func removeOwnedStagingIfUnmounted(_ stagingRoot: URL, detachIfNeeded: Bool = true) -> Bool {
         let fm = FileManager.default
-        guard CodeSignatureInspector.isRealDirectory(stagingRoot) else { return true }
-        guard let helperLock = FileLock.acquireExclusiveNonBlocking(at: helperLockURL(in: stagingRoot)) else {
-            return false
+        guard CodeSignatureInspector.isRealDirectory(stagingRoot) else {
+            ActiveCleanupRegistry.shared.unregister(stagingRoot: stagingRoot)
+            return true
         }
-        defer { helperLock.release() }
-        guard !isLockFileHeld(at: ownerLockURL(in: stagingRoot)) else { return false }
         let mountPoint = stagingRoot.appendingPathComponent("mount", isDirectory: true)
         if CodeSignatureInspector.isRealDirectory(mountPoint) {
-            if rmdir(mountPoint.path) != 0 {
+            if rmdir(mountPoint.path) != 0, detachIfNeeded {
                 let detach = ProcessRunner.run(
                     executable: "/usr/bin/hdiutil",
                     arguments: ["detach", mountPoint.path],
@@ -869,15 +899,27 @@ enum UpdateInstaller {
         }
         // mount ディレクトリが残っている場合は未解除の可能性があるためステージングを保持する。
         guard !CodeSignatureInspector.isRealDirectory(mountPoint) else { return false }
-        guard !isLockFileHeld(at: ownerLockURL(in: stagingRoot)),
-            CodeSignatureInspector.isRealDirectory(stagingRoot)
-        else { return false }
         do {
             try fm.removeItem(at: stagingRoot)
+            ActiveCleanupRegistry.shared.unregister(stagingRoot: stagingRoot)
             return true
         } catch {
             return false
         }
+    }
+
+    @discardableResult
+    static func detachAndRemoveUnownedStaging(_ stagingRoot: URL, detachIfNeeded: Bool = true) -> Bool {
+        guard CodeSignatureInspector.isRealDirectory(stagingRoot) else {
+            ActiveCleanupRegistry.shared.unregister(stagingRoot: stagingRoot)
+            return true
+        }
+        guard let helperLock = FileLock.acquireExclusiveNonBlocking(at: helperLockURL(in: stagingRoot)) else {
+            return false
+        }
+        defer { helperLock.release() }
+        guard !isLockFileHeld(at: ownerLockURL(in: stagingRoot)) else { return false }
+        return removeOwnedStagingIfUnmounted(stagingRoot, detachIfNeeded: detachIfNeeded)
     }
 
     static func cleanupOldStaging(in storeDirectory: URL, keeping active: URL? = nil) {
@@ -1321,16 +1363,20 @@ enum UpdateInstaller {
             throw ReplaceFailure(message: "新しいアプリと現在のアプリを置き換えられませんでした。", oldAppAvailable: true)
         }
 
-        // targetApp が自分で配置した新版 (expectedCandidate) のままで、復元後の targetApp も期待どおりの場合のみ復元成功とする。
-        // パス基準の再帰削除は確認と削除の間の差し替えを防げないため、ロールバック時は incoming を削除せず退避先を報告する。
+        // targetApp と退避先が想定どおりのままの場合だけ復元交換を行う。
+        // 交換後に外部変更を検出した場合は追加の再交換や削除を行わず、両方の配置を報告して中止する。
         func safeRollback(
             expectedRestored: TargetSnapshot?,
+            expectedRestoredIdentity: DirectoryIdentity?,
             restoredMessage: String,
             changedExternallyMessage: String,
             failedMessage: String
         ) -> ReplaceFailure {
             let recoveryDetail = "（退避先: \(incoming.lastPathComponent)、配置先: \(targetApp.path)）"
-            guard TargetSnapshot.capture(at: targetApp) == expectedCandidate else {
+            guard TargetSnapshot.capture(at: targetApp) == expectedCandidate,
+                let expectedRestoredIdentity,
+                DirectoryIdentity.capture(at: incoming) == expectedRestoredIdentity
+            else {
                 return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
             }
             if let expectedRestored, TargetSnapshot.capture(at: incoming) != expectedRestored {
@@ -1341,36 +1387,26 @@ enum UpdateInstaller {
             }
             let afterIncoming = TargetSnapshot.capture(at: incoming)
             let afterTarget = TargetSnapshot.capture(at: targetApp)
-            if afterIncoming == expectedCandidate {
-                if let expectedRestored, afterTarget == expectedRestored {
-                    return ReplaceFailure(
-                        message: restoredMessage + "（退避ファイル: \(incoming.lastPathComponent)）",
-                        oldAppAvailable: true)
-                }
-                if expectedRestored == nil {
-                    // 復元先のスナップショットを取得できなかった場合は両方を保持し、配置を報告する。
-                    return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
-                }
-                // 復元交換の後に別処理が targetApp を置き換えた場合、退避先が新版のままなら再交換せず保持する。
-                return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
+            if afterIncoming == expectedCandidate,
+                let expectedRestored, afterTarget == expectedRestored
+            {
+                return ReplaceFailure(
+                    message: restoredMessage + "（退避ファイル: \(incoming.lastPathComponent)）",
+                    oldAppAvailable: true)
             }
-            // 復元交換の直前に targetApp が別版へ差し替わり、復元交換が targetApp へ旧版を戻した組だけ再交換で戻す。
-            if let expectedRestored, afterTarget == expectedRestored {
-                if swapBundles(incoming, targetApp) {
-                    return ReplaceFailure(
-                        message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
-                }
+            if afterIncoming == expectedCandidate, expectedRestored == nil {
                 return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
             }
-            // 正規パスと退避先の組が復元交換で作った状態と確認できない場合は移動せず両方の配置を報告する。
             return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
         }
 
         // 交換直後に、実際に取り出された対象が検証前と同一か確認する。
+        let swappedOutIdentity = DirectoryIdentity.capture(at: incoming)
         let swappedOut = TargetSnapshot.capture(at: incoming)
         guard swappedOut == expectedTarget else {
             throw safeRollback(
                 expectedRestored: swappedOut,
+                expectedRestoredIdentity: swappedOutIdentity,
                 restoredMessage: "更新前に対象のアプリが変更されたため、アップデートを中止しました。",
                 changedExternallyMessage: "更新中に別の処理がアプリを変更したため、上書きせずに中止しました。",
                 failedMessage: "更新前に対象のアプリが変更され、元の状態への復元にも失敗しました。")
@@ -1379,16 +1415,17 @@ enum UpdateInstaller {
         guard relaunch(targetApp) else {
             throw safeRollback(
                 expectedRestored: expectedTarget,
+                expectedRestoredIdentity: DirectoryIdentity(
+                    device: expectedTarget.device, inode: expectedTarget.inode),
                 restoredMessage: "新しい Nagi を起動できなかったため、元のバージョンに戻しました。",
                 changedExternallyMessage: "新しい Nagi を起動できませんでしたが、別の処理がアプリを変更していたため現在のアプリを保持しました。",
                 failedMessage: "新しい Nagi を起動できず、元のバージョンへの自動復元にも失敗しました。")
         }
         try? fm.removeItem(at: incoming)
         if stagingRoot.lastPathComponent.hasPrefix("staging-"),
-            stagingRoot.deletingLastPathComponent().lastPathComponent == "Updates",
-            CodeSignatureInspector.isRealDirectory(stagingRoot)
+            stagingRoot.deletingLastPathComponent().lastPathComponent == "Updates"
         {
-            try? fm.removeItem(at: stagingRoot)
+            _ = removeOwnedStagingIfUnmounted(stagingRoot)
         }
     }
 

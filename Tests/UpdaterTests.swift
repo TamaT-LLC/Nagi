@@ -635,14 +635,18 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check((try UpdateInstaller.consumePendingLinks(in: storeDir)) == [linkA, linkB, linkC], "安全な外部 URL をマージ保存・復元")
     check((try UpdateInstaller.consumePendingLinks(in: storeDir)).isEmpty, "復元後は引き継ぎファイルを削除")
 
-    // 破損した pending-links.json はエラーを返し、別名で保全した後は今後の保存を再開できる
+    // 破損した pending-links.json は damaged エラーを返し、別名で保全した後は今後の保存を再開できる
     let pendingFile = UpdateInstaller.pendingLinksURL(in: storeDir)
     try Data("{broken json".utf8).write(to: pendingFile)
     do {
         _ = try UpdateInstaller.consumePendingLinks(in: storeDir)
         check(false, "破損した保留 URL ファイルは読み取りに失敗する")
-    } catch {
-        check(fm.fileExists(atPath: pendingFile.path), "復号失敗時に保留 URL ファイルを削除せず保持")
+    } catch let error as PendingLinksError {
+        if case .damaged = error {
+            check(fm.fileExists(atPath: pendingFile.path), "復号失敗時は damaged を返しファイルを削除せず保持")
+        } else {
+            check(false, "破損 JSON は damaged エラーとして区別する")
+        }
     }
     let quarantinedPending = try UpdateInstaller.quarantineDamagedPendingLinks(in: storeDir)
     let quarantinedContent = try String(contentsOf: quarantinedPending, encoding: .utf8)
@@ -654,7 +658,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check((try UpdateInstaller.consumePendingLinks(in: storeDir)) == [linkA], "破損ファイル保全後は新規保存と復元を再開できる")
     try fm.removeItem(at: quarantinedPending)
 
-    // 引き継ぎファイルを読めても削除できなければエラーを返し、重複開封を防ぐ
+    // 引き継ぎファイルを読めても削除できなければ removalFailed エラーを返し、破損扱いせず再試行可能にする
     let roPendingStore = work.appendingPathComponent("ReadOnlyPendingStore", isDirectory: true)
     try fm.createDirectory(at: roPendingStore, withIntermediateDirectories: true)
     try UpdateInstaller.savePendingLinks([linkA], in: roPendingStore)
@@ -664,13 +668,46 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     do {
         _ = try UpdateInstaller.consumePendingLinks(in: roPendingStore)
         check(false, "引き継ぎファイルを削除できない場合は失敗する")
-    } catch {
-        check(
-            fm.fileExists(atPath: UpdateInstaller.pendingLinksURL(in: roPendingStore).path),
-            "削除失敗時はエラーを返し、ファイルを保持して再試行可能にする")
+    } catch let error as PendingLinksError {
+        if case .removalFailed = error {
+            check(
+                fm.fileExists(atPath: UpdateInstaller.pendingLinksURL(in: roPendingStore).path),
+                "削除失敗時は removalFailed を返し、破損扱いせずファイルを保持して再試行可能にする")
+        } else {
+            check(false, "削除失敗は damaged ではなく removalFailed として区別する")
+        }
     }
     try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roUpdatesDir.path)
     check((try UpdateInstaller.consumePendingLinks(in: roPendingStore)) == [linkA], "権限回復後の再試行で復元・削除に成功")
+
+    // ActiveCleanupRegistry: 後続の回収で削除に成功したらレジストリから除外し、残存 mount がある場合は維持する
+    let (regStaging, regLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    regLock.release()
+    _ = ActiveCleanupRegistry.shared.register(stagingRoot: regStaging)
+    check(
+        ActiveCleanupRegistry.shared.activeStagingRoots(in: storeDir).contains(where: {
+            $0.path == regStaging.path
+        }),
+        "清掃レジストリに登録されたステージングを取得")
+    let nonEmptyMount = regStaging.appendingPathComponent("mount", isDirectory: true)
+    try fm.createDirectory(at: nonEmptyMount, withIntermediateDirectories: false)
+    let mountMarker = nonEmptyMount.appendingPathComponent("still-mounted")
+    try Data("busy".utf8).write(to: mountMarker)
+    check(
+        !UpdateInstaller.detachAndRemoveUnownedStaging(regStaging, detachIfNeeded: false)
+            && fm.fileExists(atPath: regStaging.path)
+            && ActiveCleanupRegistry.shared.activeStagingRoots(in: storeDir).contains(where: {
+                $0.path == regStaging.path
+            }),
+        "mount が残っている場合はステージングを削除せずレジストリ登録も維持")
+    try fm.removeItem(at: mountMarker)
+    check(
+        UpdateInstaller.detachAndRemoveUnownedStaging(regStaging, detachIfNeeded: false)
+            && !fm.fileExists(atPath: regStaging.path)
+            && !ActiveCleanupRegistry.shared.activeStagingRoots(in: storeDir).contains(where: {
+                $0.path == regStaging.path
+            }),
+        "回収に成功したステージングはレジストリからも除外する")
 
     let oversizedLinks = Array(repeating: linkA, count: 15_000)
     do {
@@ -996,8 +1033,8 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     try fm.removeItem(at: targetApp)
     try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
 
-    // ロールバック時の外部変更検出後、元の配置へ戻す 3 回目の交換も失敗した場合は両方を保持し配置先を報告する
-    let restoreBackSwapAttempts = LockedState(0)
+    // 復元交換後に退避先が新版でない不一致を検出しても、由来を確定できないため追加の再交換は行わず両方を保持して報告する
+    let mismatchSwapAttempts = LockedState(0)
     do {
         try UpdateInstaller.replaceBundleAndRelaunch(
             stagedApp: stagedNewApp,
@@ -1008,42 +1045,42 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
             verifyIncoming: { _, _, _ in },
             swapBundles: { first, second in
-                let count = restoreBackSwapAttempts.withLock { c -> Int in
+                let count = mismatchSwapAttempts.withLock { c -> Int in
                     c += 1
                     return c
                 }
                 if count == 1 { return portableSwapDirectories(first, second) }
                 if count == 2 {
-                    // 交換の瞬間に targetApp が別版 (0.3.0) に差し替わった状況を模擬する
-                    try? fm.removeItem(at: second)
-                    try? fm.copyItem(at: externalApp, to: second)
-                    return portableSwapDirectories(first, second)
+                    // 復元交換の直後に退避先だけが別版 (0.3.0) に差し替わった状況を模擬する
+                    let ok = portableSwapDirectories(first, second)
+                    try? fm.removeItem(at: first)
+                    try? fm.copyItem(at: externalApp, to: first)
+                    return ok
                 }
-                // 元の配置へ戻す 3 回目の交換を失敗させる
                 return false
             },
             relaunch: { _ in false })
-        check(false, "元の配置への復元交換失敗時はエラーを返す")
+        check(false, "復元交換後の退避先不一致はエラーを返す")
     } catch let error as UpdateInstaller.ReplaceFailure {
         check(
             !error.oldAppAvailable && error.message.contains(targetApp.path)
                 && error.message.contains(".Nagi.update-"),
-            "元の配置へ戻す交換の失敗時は oldAppAvailable = false と実際の配置・退避先を報告")
+            "復元交換後の退避先不一致時は oldAppAvailable = false と両方の配置先を報告")
     }
-    check(restoreBackSwapAttempts.withLock { $0 } == 3, "不一致検出後に元の配置へ戻す 3 回目の交換を実際に試行")
-    let backupsAfterRestoreBackFail = try fm.contentsOfDirectory(atPath: installDir.path).filter {
+    check(mismatchSwapAttempts.withLock { $0 } == 2, "復元交換後の退避先不一致では 3 回目の再交換を行わない")
+    let backupsAfterMismatch = try fm.contentsOfDirectory(atPath: installDir.path).filter {
         $0.hasPrefix(".Nagi.update-")
     }
-    check(backupsAfterRestoreBackFail.count == 1, "3 回目の交換失敗時も両方のアプリを削除せず保持")
-    let restoreFailTargetMarker = try String(
+    check(backupsAfterMismatch.count == 1, "退避先不一致時も両方のアプリを削除せず保持")
+    let mismatchTargetMarker = try String(
         contentsOf: targetApp.appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
-    let restoreFailBackupMarker = try String(
-        contentsOf: installDir.appendingPathComponent(backupsAfterRestoreBackFail[0])
+    let mismatchBackupMarker = try String(
+        contentsOf: installDir.appendingPathComponent(backupsAfterMismatch[0])
             .appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
     check(
-        restoreFailTargetMarker == "old-version" && restoreFailBackupMarker == "external-0.3.0",
-        "3 回目の交換失敗時も配置先と退避先の両方のアプリ内容を保持")
-    for leftover in backupsAfterRestoreBackFail {
+        mismatchTargetMarker == "old-version" && mismatchBackupMarker == "external-0.3.0",
+        "退避先不一致時は復元済みの旧版を正規パスに残し、退避先の別版も移動せず保持")
+    for leftover in backupsAfterMismatch {
         try fm.removeItem(at: installDir.appendingPathComponent(leftover))
     }
     try fm.removeItem(at: targetApp)
