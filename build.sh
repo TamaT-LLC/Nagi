@@ -9,6 +9,10 @@ mkdir -p "$work"
 work="$(cd "$work" && pwd)"
 build="$work/build"
 custom_cef="${NAGI_CEF_DIR:-}"
+if [[ -n "$custom_cef" && -n "${NAGI_ENGINE_LOCK:-}" ]]; then
+  echo "NAGI_CEF_DIR と NAGI_ENGINE_LOCK は同時に指定できません。" >&2
+  exit 1
+fi
 if [[ -n "$custom_cef" ]]; then
   if [[ "$custom_cef" != /* ]]; then custom_cef="$caller_dir/$custom_cef"; fi
   [[ -d "$custom_cef" ]] || { echo "NAGI_CEF_DIR が見つかりません: $custom_cef"; exit 1; }

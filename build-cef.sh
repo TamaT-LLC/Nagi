@@ -66,6 +66,7 @@ build_args() {
     "--branch=$branch"
     "--checkout=$checkout"
     "--arm64-build"
+    "--with-pgo-profiles"
     "--force-build"
     "--no-debug-build"
     "--no-debug-tests"
