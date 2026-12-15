@@ -107,7 +107,7 @@ struct Download: Identifiable {
     private var stopped = false
     private var closeQueue: [UUID] = []
     private var batchIDs = Set<UUID>()
-    private var batchTransferTabs = Set<UUID>()
+    private var interruptedTransferTabs = Set<UUID>()
     private var waitingForClose: UUID?
     private var pendingRemoval: UUID?
     private var finish: (() -> Void)?
@@ -384,14 +384,14 @@ struct Download: Identifiable {
             updater.cancelPendingRestart()
         }
         restartAfterShutdown = forUpdate
-        batchTransferTabs.removeAll()
+        interruptedTransferTabs.removeAll()
         exitVideo()
         busy = true
         CloseBrowserTools { [weak self] allowed in
             guard let self else { return }
-            guard allowed, self.transferring.isEmpty, self.batchTransferTabs.isEmpty else {
+            guard allowed, self.transferring.isEmpty, self.interruptedTransferTabs.isEmpty else {
                 let hasActive = !self.transferring.isEmpty
-                let interrupted = self.batchTransferTabs
+                let interrupted = self.interruptedTransferTabs
                 self.cancelBatch()
                 if hasActive {
                     self.showActiveTransfer()
@@ -402,9 +402,9 @@ struct Download: Identifiable {
             }
             self.closeAll(Set(self.pages.keys)) { [weak self] in
                 guard let self else { return }
-                guard self.transferring.isEmpty, self.batchTransferTabs.isEmpty else {
+                guard self.transferring.isEmpty, self.interruptedTransferTabs.isEmpty else {
                     let hasActive = !self.transferring.isEmpty
-                    let interrupted = self.batchTransferTabs
+                    let interrupted = self.interruptedTransferTabs
                     self.cancelBatch()
                     if hasActive {
                         self.showActiveTransfer()
@@ -414,7 +414,7 @@ struct Download: Identifiable {
                     return
                 }
                 self.batchIDs.removeAll()
-                self.batchTransferTabs.removeAll()
+                self.interruptedTransferTabs.removeAll()
                 self.session.current.select(self.space.selected, now: Date())
                 self.pendingSave?.cancel()
                 self.save()
@@ -447,7 +447,7 @@ struct Download: Identifiable {
     }
 
     private func closeAll(_ ids: Set<UUID>, completion: @escaping () -> Void) {
-        if !busy { batchTransferTabs.removeAll() }
+        if !busy { interruptedTransferTabs.removeAll() }
         busy = true
         batchIDs = ids
         finish = completion
@@ -457,8 +457,8 @@ struct Download: Identifiable {
     }
 
     private func closeNext() {
-        if !batchTransferTabs.isDisjoint(with: batchIDs) {
-            let interrupted = batchTransferTabs.intersection(batchIDs)
+        if !interruptedTransferTabs.isDisjoint(with: batchIDs) {
+            let interrupted = interruptedTransferTabs.intersection(batchIDs)
             cancelBatch()
             showTransferBlocked(interrupted: interrupted)
             return
@@ -486,7 +486,7 @@ struct Download: Identifiable {
         finish = nil
         closeQueue = []
         batchIDs.removeAll()
-        batchTransferTabs.removeAll()
+        interruptedTransferTabs.removeAll()
         busy = false
         if restartAfterShutdown {
             restartAfterShutdown = false
@@ -530,7 +530,7 @@ struct Download: Identifiable {
         closing.remove(id)
         closeSequence.finish(id)
         for index in downloads.indices where downloads[index].tabID == id && downloads[index].active {
-            if busy { batchTransferTabs.insert(id) }
+            if busy { interruptedTransferTabs.insert(id) }
             let previous = downloads[index].progress
             downloads[index].progress = .init(
                 number: previous.number, path: previous.path, received: previous.received,
@@ -603,9 +603,6 @@ struct Download: Identifiable {
             downloads[index].progress = change
         } else {
             downloads.insert(Download(spaceID: owner, tabID: id, progress: change), at: 0)
-        }
-        if busy, change.state == .running {
-            batchTransferTabs.insert(id)
         }
         if owner == space.id {
             if change.state == .done { toast("保存しました　" + URL(fileURLWithPath: change.path).lastPathComponent) }
@@ -1174,7 +1171,7 @@ extension Browser {
         closeAll(ids) { [weak self] in
             guard let self else { return }
             self.batchIDs.removeAll()
-            self.batchTransferTabs.removeAll()
+            self.interruptedTransferTabs.removeAll()
             self.feedCache.removeValue(forKey: self.space.id)
             self.session.shelve(now: Date())
             self.busy = false
@@ -1207,7 +1204,7 @@ extension Browser {
         closeAll(ids) { [weak self] in
             guard let self else { return }
             self.batchIDs.removeAll()
-            self.batchTransferTabs.removeAll()
+            self.interruptedTransferTabs.removeAll()
             self.busy = false
             defer { self.display() }
             guard self.canCloseSpace(id) else { return }

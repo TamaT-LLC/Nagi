@@ -451,9 +451,19 @@ private func makeUnsavedLinksAccessory(_ text: String) -> NSScrollView {
     let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 140))
     scroll.hasVerticalScroller = true
     scroll.borderType = .bezelBorder
-    let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 404, height: 140))
+    let width = scroll.contentSize.width
+    let view = NSTextView(frame: NSRect(x: 0, y: 0, width: width, height: 140))
     view.isEditable = false
     view.isSelectable = true
+    view.isVerticallyResizable = true
+    view.isHorizontallyResizable = false
+    view.autoresizingMask = [.width]
+    view.minSize = NSSize(width: 0, height: 140)
+    view.maxSize = NSSize(
+        width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    view.textContainer?.containerSize = NSSize(
+        width: width, height: CGFloat.greatestFiniteMagnitude)
+    view.textContainer?.widthTracksTextView = true
     view.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
     view.string = text
     scroll.documentView = view

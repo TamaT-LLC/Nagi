@@ -519,6 +519,13 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     try fm.createDirectory(at: storeDir, withIntermediateDirectories: true)
     let (staleStaging, staleLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
     staleLock.release()
+    let orphanCreating = UpdateInstaller.updatesDirectory(in: storeDir)
+        .appendingPathComponent(".creating-orphan", isDirectory: true)
+    try fm.createDirectory(at: orphanCreating, withIntermediateDirectories: false)
+    let (mountedStale, mountedStaleLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    mountedStaleLock.release()
+    let emptyMount = mountedStale.appendingPathComponent("mount", isDirectory: true)
+    try fm.createDirectory(at: emptyMount, withIntermediateDirectories: false)
     let (lockedStaging, ownerLease) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
     let (keepStaging, keepLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
     defer { keepLock.release() }
@@ -528,9 +535,10 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         "makeOwnedStagingRoot は公開時点で親ロックを保持している")
     UpdateInstaller.cleanupOldStaging(in: storeDir, keeping: keepStaging)
     check(
-        !fm.fileExists(atPath: staleStaging.path) && fm.fileExists(atPath: keepStaging.path)
-            && fm.fileExists(atPath: lockedStaging.path),
-        "古い領域のみ削除し、保持中と親ロック中のステージングを保護")
+        !fm.fileExists(atPath: staleStaging.path) && !fm.fileExists(atPath: orphanCreating.path)
+            && !fm.fileExists(atPath: mountedStale.path)
+            && fm.fileExists(atPath: keepStaging.path) && fm.fileExists(atPath: lockedStaging.path),
+        "古い領域・異常終了で残った .creating-*・空の mount を含む未ロック領域を削除し、使用中を保護")
     let helperLease = FileLock.acquireExclusiveNonBlocking(at: UpdateInstaller.helperLockURL(in: lockedStaging))
     check(helperLease != nil, "ヘルパーへのオーバーラップリースを取得")
     ownerLease.release()
@@ -609,6 +617,24 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         check(fm.fileExists(atPath: pendingFile.path), "復号失敗時に保留 URL ファイルを削除せず保持")
     }
     try fm.removeItem(at: pendingFile)
+
+    // 引き継ぎファイルを読めても削除できなければエラーを返し、重複開封を防ぐ
+    let roPendingStore = work.appendingPathComponent("ReadOnlyPendingStore", isDirectory: true)
+    try fm.createDirectory(at: roPendingStore, withIntermediateDirectories: true)
+    try UpdateInstaller.savePendingLinks([linkA], in: roPendingStore)
+    let roUpdatesDir = UpdateInstaller.updatesDirectory(in: roPendingStore)
+    try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roUpdatesDir.path)
+    defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roUpdatesDir.path) }
+    do {
+        _ = try UpdateInstaller.consumePendingLinks(in: roPendingStore)
+        check(false, "引き継ぎファイルを削除できない場合は失敗する")
+    } catch {
+        check(
+            fm.fileExists(atPath: UpdateInstaller.pendingLinksURL(in: roPendingStore).path),
+            "削除失敗時はエラーを返し、ファイルを保持して再試行可能にする")
+    }
+    try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roUpdatesDir.path)
+    check((try UpdateInstaller.consumePendingLinks(in: roPendingStore)) == [linkA], "権限回復後の再試行で復元・削除に成功")
 
     let oversizedLinks = Array(repeating: linkA, count: 15_000)
     do {
@@ -851,13 +877,55 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
             })
         check(false, "退避先差し替え時はロールバック成功にしない")
     } catch let error as UpdateInstaller.ReplaceFailure {
-        check(!error.oldAppAvailable, "退避先が別版に差し替えられていた場合は oldAppAvailable = false")
+        check(
+            !error.oldAppAvailable && error.message.contains(targetApp.path)
+                && error.message.contains(".Nagi.update-"),
+            "退避先が別版に差し替えられていた場合は oldAppAvailable = false と両方の配置先を報告")
     }
     let backupsAfterTamperedIncoming = try fm.contentsOfDirectory(atPath: installDir.path).filter {
         $0.hasPrefix(".Nagi.update-")
     }
     check(backupsAfterTamperedIncoming.count == 1, "退避先差し替え時は外部配置アプリを削除せず両方保持")
     for leftover in backupsAfterTamperedIncoming {
+        try fm.removeItem(at: installDir.appendingPathComponent(leftover))
+    }
+    try fm.removeItem(at: targetApp)
+    try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
+
+    // 初回交換で退避した対象がスナップショットを取れない不正ディレクトリだった場合、新版も削除せず両方を保持して報告
+    let brokenExternal = work.appendingPathComponent("BrokenExternal.app", isDirectory: true)
+    try fm.createDirectory(at: brokenExternal, withIntermediateDirectories: true)
+    var injectedBrokenExternal = false
+    do {
+        try UpdateInstaller.replaceBundleAndRelaunch(
+            stagedApp: stagedNewApp,
+            targetApp: targetApp,
+            stagingRoot: keepStaging,
+            expectedVersion: v020!,
+            supportsSwapRenaming: { _ in true },
+            copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+            verifyIncoming: { _, _, _ in },
+            swapBundles: { first, second in
+                if !injectedBrokenExternal {
+                    injectedBrokenExternal = true
+                    try? fm.removeItem(at: second)
+                    try? fm.copyItem(at: brokenExternal, to: second)
+                }
+                return portableSwapDirectories(first, second)
+            },
+            relaunch: { _ in true })
+        check(false, "復元先スナップショット取得不可時はエラーを返す")
+    } catch let error as UpdateInstaller.ReplaceFailure {
+        check(
+            !error.oldAppAvailable && error.message.contains(targetApp.path)
+                && error.message.contains(".Nagi.update-"),
+            "復元先を確認できない場合は oldAppAvailable = false と両方の配置先を報告")
+    }
+    let backupsAfterUnverifiableRestore = try fm.contentsOfDirectory(atPath: installDir.path).filter {
+        $0.hasPrefix(".Nagi.update-")
+    }
+    check(backupsAfterUnverifiableRestore.count == 1, "復元先を確認できない場合は新版を削除せず両方を保持")
+    for leftover in backupsAfterUnverifiableRestore {
         try fm.removeItem(at: installDir.appendingPathComponent(leftover))
     }
     try fm.removeItem(at: targetApp)
@@ -1011,6 +1079,11 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     // 終了後のクリーンアップヘルパーの引数検証と動作検証
     check(
         UpdateInstaller.handleHelperInvocationIfNeeded(
+            arguments: ["Nagi", UpdateInstaller.cleanupFlag, String(shortPID), "Updates/staging-relative"])
+            == 2,
+        "相対パスのクリーンアップ引数を URL 変換前に拒否")
+    check(
+        UpdateInstaller.handleHelperInvocationIfNeeded(
             arguments: ["Nagi", UpdateInstaller.cleanupFlag, String(shortPID), "/tmp/not-updates/staging-bad"])
             == 2,
         "Updates 配下以外のクリーンアップ対象パスを拒否")
@@ -1028,6 +1101,14 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
         "ロック解放後のステージングはクリーンアップヘルパーが削除する")
 
     check(UpdateInstaller.handleHelperInvocationIfNeeded(arguments: ["Nagi"]) == nil, "通常起動はヘルパー扱いしない")
+    check(
+        UpdateInstaller.handleHelperInvocationIfNeeded(
+            arguments: [
+                "Nagi", UpdateInstaller.helperFlag, "99999", "relative/a.app", "/tmp/b.app",
+                "/tmp/Updates/staging-1", "/tmp/Updates/last-install-error.txt", "0.2.0",
+            ])
+            == 2,
+        "相対パスのヘルパー引数を URL 変換前に拒否")
     check(
         UpdateInstaller.handleHelperInvocationIfNeeded(
             arguments: [

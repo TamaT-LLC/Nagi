@@ -587,6 +587,19 @@ final class FileLock: @unchecked Sendable {
         return FileLock(fd: fd)
     }
 
+    static func acquireExclusive(at url: URL) -> FileLock? {
+        let parent = url.deletingLastPathComponent()
+        guard CodeSignatureInspector.isRealDirectory(parent) else { return nil }
+        let fd = open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        while flock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            close(fd)
+            return nil
+        }
+        return FileLock(fd: fd)
+    }
+
     func release() {
         lock.lock()
         let current = fd
@@ -670,6 +683,10 @@ enum UpdateInstaller {
 
     static func installLockURL(in storeDirectory: URL) -> URL {
         updatesDirectory(in: storeDirectory).appendingPathComponent(".install.lock")
+    }
+
+    static func stagingCatalogLockURL(in storeDirectory: URL) -> URL {
+        updatesDirectory(in: storeDirectory).appendingPathComponent(".staging.lock")
     }
 
     static func ownerLockURL(in stagingRoot: URL) -> URL {
@@ -760,8 +777,12 @@ enum UpdateInstaller {
                 throw UpdateError.installFailed("保留中の URL ファイルの形式が正しくないため読み込めませんでした。")
             }
             let urls = strings.compactMap { Address.web($0) }
-            // 正常に読み取り・復号できた場合だけ削除し、失敗時は復旧用にファイルを保持する。
-            try? FileManager.default.removeItem(at: file)
+            // 正常に削除できた場合だけ URL を返し、削除失敗時は重複起動を防ぐためエラーとする。
+            do {
+                try FileManager.default.removeItem(at: file)
+            } catch {
+                throw UpdateError.installFailed("保留中の URL ファイルを削除できなかったため読み込めませんでした。")
+            }
             return urls
         }
     }
@@ -780,9 +801,13 @@ enum UpdateInstaller {
         return root
     }
 
-    /// 掃除対象の `staging-*` として公開する前に `.owner.lock` を取得し、他起動の清掃と競合しないようにする。
+    /// 掃除対象の `staging-*` として公開する前に `.owner.lock` を取得し、共通ロックで `.creating-*` の回収と直列化する。
     static func makeOwnedStagingRoot(in storeDirectory: URL) throws -> (root: URL, lock: FileLock) {
         let root = try prepareUpdatesRoot(in: storeDirectory)
+        guard let catalogLock = FileLock.acquireExclusive(at: stagingCatalogLockURL(in: storeDirectory)) else {
+            throw UpdateError.installFailed("アップデート用の一時フォルダを確保できませんでした。")
+        }
+        defer { catalogLock.release() }
         let id = UUID().uuidString
         let pending = root.appendingPathComponent(".creating-\(id)", isDirectory: true)
         let staging = root.appendingPathComponent("staging-\(id)", isDirectory: true)
@@ -802,15 +827,69 @@ enum UpdateInstaller {
         return (staging, lock)
     }
 
+    @discardableResult
+    static func detachAndRemoveUnownedStaging(_ stagingRoot: URL) -> Bool {
+        let fm = FileManager.default
+        guard CodeSignatureInspector.isRealDirectory(stagingRoot) else { return true }
+        guard let helperLock = FileLock.acquireExclusiveNonBlocking(at: helperLockURL(in: stagingRoot)) else {
+            return false
+        }
+        defer { helperLock.release() }
+        guard !isLockFileHeld(at: ownerLockURL(in: stagingRoot)) else { return false }
+        let mountPoint = stagingRoot.appendingPathComponent("mount", isDirectory: true)
+        if CodeSignatureInspector.isRealDirectory(mountPoint) {
+            if rmdir(mountPoint.path) != 0 {
+                let detach = ProcessRunner.run(
+                    executable: "/usr/bin/hdiutil",
+                    arguments: ["detach", mountPoint.path],
+                    timeout: 30)
+                if detach.exitCode != 0 {
+                    _ = ProcessRunner.run(
+                        executable: "/usr/bin/hdiutil",
+                        arguments: ["detach", mountPoint.path, "-force"],
+                        timeout: 15)
+                }
+                _ = rmdir(mountPoint.path)
+            }
+        }
+        // mount ディレクトリが残っている場合は未解除の可能性があるためステージングを保持する。
+        guard !CodeSignatureInspector.isRealDirectory(mountPoint) else { return false }
+        guard !isLockFileHeld(at: ownerLockURL(in: stagingRoot)),
+            CodeSignatureInspector.isRealDirectory(stagingRoot)
+        else { return false }
+        do {
+            try fm.removeItem(at: stagingRoot)
+            return true
+        } catch {
+            return false
+        }
+    }
+
     static func cleanupOldStaging(in storeDirectory: URL, keeping active: URL? = nil) {
         let root = updatesDirectory(in: storeDirectory)
-        guard CodeSignatureInspector.isRealDirectory(root),
-            let items = try? FileManager.default.contentsOfDirectory(atPath: root.path)
-        else { return }
-        for name in items where name.hasPrefix("staging-") {
+        guard CodeSignatureInspector.isRealDirectory(root) else { return }
+        let fm = FileManager.default
+        var stagingNames = [String]()
+        if let catalogLock = FileLock.acquireExclusive(at: stagingCatalogLockURL(in: storeDirectory)) {
+            defer { catalogLock.release() }
+            guard let items = try? fm.contentsOfDirectory(atPath: root.path) else { return }
+            for name in items {
+                if name.hasPrefix(".creating-") {
+                    let item = root.appendingPathComponent(name, isDirectory: true)
+                    if !isStagingInUse(item) {
+                        try? fm.removeItem(at: item)
+                    }
+                } else if name.hasPrefix("staging-") {
+                    stagingNames.append(name)
+                }
+            }
+        } else if let items = try? fm.contentsOfDirectory(atPath: root.path) {
+            stagingNames = items.filter { $0.hasPrefix("staging-") }
+        }
+        for name in stagingNames {
             let item = root.appendingPathComponent(name, isDirectory: true)
             if item.path == active?.path || isStagingInUse(item) { continue }
-            try? FileManager.default.removeItem(at: item)
+            _ = detachAndRemoveUnownedStaging(item)
         }
     }
 
@@ -863,12 +942,14 @@ enum UpdateInstaller {
             cancelToken: cancelToken)
         guard attach.exitCode == 0 else {
             // キャンセルで attach が中断された直後にマウントが成立している可能性に備えて念のため解除を試みる。
-            _ = ProcessRunner.run(
-                executable: "/usr/bin/hdiutil",
-                arguments: ["detach", mountPoint.path, "-force"],
-                timeout: 15)
-            try? fm.removeItem(at: mountPoint)
-            if (try? fm.attributesOfItem(atPath: mountPoint.path)) == nil {
+            if rmdir(mountPoint.path) != 0 {
+                _ = ProcessRunner.run(
+                    executable: "/usr/bin/hdiutil",
+                    arguments: ["detach", mountPoint.path, "-force"],
+                    timeout: 15)
+                _ = rmdir(mountPoint.path)
+            }
+            if !CodeSignatureInspector.isRealDirectory(mountPoint) {
                 ActiveCleanupRegistry.shared.unregister(cleanupID)
             }
             if cancelToken?.isCancelled == true { throw UpdateError.cancelled }
@@ -887,8 +968,8 @@ enum UpdateInstaller {
                         arguments: ["detach", mountPoint.path, "-force"],
                         timeout: 15)
                 }
-                try? fm.removeItem(at: mountPoint)
-                if (try? fm.attributesOfItem(atPath: mountPoint.path)) == nil {
+                _ = rmdir(mountPoint.path)
+                if !CodeSignatureInspector.isRealDirectory(mountPoint) {
                     ActiveCleanupRegistry.shared.unregister(cleanupID)
                 }
             }
@@ -1046,11 +1127,11 @@ enum UpdateInstaller {
     private static func handleCleanupInvocation(arguments: [String]) -> Int32 {
         guard arguments.count == 4,
             let parentPID = pid_t(arguments[2]), parentPID > 1,
+            arguments[3].hasPrefix("/"),
             !arguments[3].split(separator: "/").contains("..")
         else { return 2 }
         let stagingRoot = URL(fileURLWithPath: arguments[3], isDirectory: true)
-        guard stagingRoot.path.hasPrefix("/"),
-            stagingRoot.lastPathComponent.hasPrefix("staging-"),
+        guard stagingRoot.lastPathComponent.hasPrefix("staging-"),
             stagingRoot.deletingLastPathComponent().lastPathComponent == "Updates"
         else { return 2 }
 
@@ -1062,33 +1143,7 @@ enum UpdateInstaller {
         case .failed:
             guard isProcessGone(parentPID) else { return 1 }
         }
-        let fm = FileManager.default
-        guard CodeSignatureInspector.isRealDirectory(stagingRoot) else { return 0 }
-        guard let helperLock = FileLock.acquireExclusiveNonBlocking(at: helperLockURL(in: stagingRoot)) else {
-            return 0
-        }
-        defer { helperLock.release() }
-        guard !isLockFileHeld(at: ownerLockURL(in: stagingRoot)) else { return 0 }
-        let mountPoint = stagingRoot.appendingPathComponent("mount", isDirectory: true)
-        if CodeSignatureInspector.isRealDirectory(mountPoint) {
-            let detach = ProcessRunner.run(
-                executable: "/usr/bin/hdiutil",
-                arguments: ["detach", mountPoint.path],
-                timeout: 30)
-            if detach.exitCode != 0 {
-                _ = ProcessRunner.run(
-                    executable: "/usr/bin/hdiutil",
-                    arguments: ["detach", mountPoint.path, "-force"],
-                    timeout: 15)
-            }
-            try? fm.removeItem(at: mountPoint)
-        }
-        if (try? fm.attributesOfItem(atPath: mountPoint.path)) == nil,
-            !isLockFileHeld(at: ownerLockURL(in: stagingRoot)),
-            CodeSignatureInspector.isRealDirectory(stagingRoot)
-        {
-            try? fm.removeItem(at: stagingRoot)
-        }
+        _ = detachAndRemoveUnownedStaging(stagingRoot)
         return 0
     }
 
@@ -1101,17 +1156,21 @@ enum UpdateInstaller {
         guard arguments[1] == helperFlag else { return nil }
         guard arguments.count == 8,
             let parentPID = pid_t(arguments[2]), parentPID > 1,
+            arguments[3].hasPrefix("/"), arguments[4].hasPrefix("/"),
+            arguments[5].hasPrefix("/"), arguments[6].hasPrefix("/"),
+            !arguments[3].split(separator: "/").contains(".."),
+            !arguments[4].split(separator: "/").contains(".."),
+            !arguments[5].split(separator: "/").contains(".."),
+            !arguments[6].split(separator: "/").contains(".."),
             let expectedVersion = AppVersion(arguments[7], requirePrefixV: false)
         else { return 2 }
         let stagedApp = URL(fileURLWithPath: arguments[3], isDirectory: true)
         let targetApp = URL(fileURLWithPath: arguments[4], isDirectory: true)
         let stagingRoot = URL(fileURLWithPath: arguments[5], isDirectory: true)
         let errorFile = URL(fileURLWithPath: arguments[6])
-        guard stagedApp.path.hasPrefix("/"), targetApp.path.hasPrefix("/"),
-            targetApp.pathExtension == "app", stagingRoot.path.hasPrefix("/"),
+        guard targetApp.pathExtension == "app",
             stagingRoot.lastPathComponent.hasPrefix("staging-"),
             stagingRoot.deletingLastPathComponent().lastPathComponent == "Updates",
-            errorFile.path.hasPrefix("/"),
             errorFile.lastPathComponent == "last-install-error.txt",
             errorFile.deletingLastPathComponent().lastPathComponent == "Updates"
         else { return 2 }
@@ -1244,7 +1303,7 @@ enum UpdateInstaller {
         }
 
         // targetApp が自分で配置した新版 (expectedCandidate) のままで、復元後の targetApp も期待どおりの場合のみ新版を削除する。
-        // 外部処理が別版を配置していた場合は上書きも削除もせず、復旧情報を残す。
+        // 外部処理が別版を配置していた場合や復元先を確認できない場合は、どちらも削除せず配置情報を残す。
         func safeRollback(
             expectedRestored: TargetSnapshot?,
             restoredMessage: String,
@@ -1253,25 +1312,24 @@ enum UpdateInstaller {
         ) -> ReplaceFailure {
             let recoveryDetail = "（現在のアプリ: \(targetApp.path)、退避先: \(incoming.lastPathComponent)）"
             guard TargetSnapshot.capture(at: targetApp) == expectedCandidate else {
-                return ReplaceFailure(message: changedExternallyMessage, oldAppAvailable: false)
+                return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
             }
             guard swapBundles(incoming, targetApp) else {
                 return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
             }
             if TargetSnapshot.capture(at: incoming) == expectedCandidate {
-                if let expectedRestored {
-                    if TargetSnapshot.capture(at: targetApp) == expectedRestored {
-                        try? fm.removeItem(at: incoming)
-                        return ReplaceFailure(message: restoredMessage, oldAppAvailable: true)
-                    }
-                } else {
+                if let expectedRestored, TargetSnapshot.capture(at: targetApp) == expectedRestored {
                     try? fm.removeItem(at: incoming)
-                    return ReplaceFailure(message: restoredMessage, oldAppAvailable: false)
+                    return ReplaceFailure(message: restoredMessage, oldAppAvailable: true)
+                }
+                if expectedRestored == nil {
+                    // 復元先のスナップショットを取得できなかった場合は新版も削除せず、両方の配置を報告する。
+                    return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
                 }
             }
             // 交換の瞬間に別版が入り込んだり退避先が変わっていた場合は削除せず、元の配置へ戻す。
             if swapBundles(incoming, targetApp) {
-                return ReplaceFailure(message: changedExternallyMessage, oldAppAvailable: false)
+                return ReplaceFailure(message: changedExternallyMessage + recoveryDetail, oldAppAvailable: false)
             }
             return ReplaceFailure(message: failedMessage + recoveryDetail, oldAppAvailable: false)
         }
