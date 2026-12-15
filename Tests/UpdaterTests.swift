@@ -635,28 +635,52 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check((try UpdateInstaller.consumePendingLinks(in: storeDir)) == [linkA, linkB, linkC], "安全な外部 URL をマージ保存・復元")
     check((try UpdateInstaller.consumePendingLinks(in: storeDir)).isEmpty, "復元後は引き継ぎファイルを削除")
 
-    // 破損した pending-links.json は damaged エラーを返し、別名で保全した後は今後の保存を再開できる
+    // 破損した pending-links.json は damaged エラーと同一性を返し、同じファイルだけ別名で保全する
     let pendingFile = UpdateInstaller.pendingLinksURL(in: storeDir)
     try Data("{broken json".utf8).write(to: pendingFile)
+    var damagedIdentity: FileIdentity?
     do {
         _ = try UpdateInstaller.consumePendingLinks(in: storeDir)
         check(false, "破損した保留 URL ファイルは読み取りに失敗する")
     } catch let error as PendingLinksError {
-        if case .damaged = error {
-            check(fm.fileExists(atPath: pendingFile.path), "復号失敗時は damaged を返しファイルを削除せず保持")
+        if case .damaged(_, let identity) = error {
+            damagedIdentity = identity
+            check(identity != nil && fm.fileExists(atPath: pendingFile.path), "復号失敗時は damaged と同一性を返しファイルを保持")
         } else {
             check(false, "破損 JSON は damaged エラーとして区別する")
         }
     }
-    let quarantinedPending = try UpdateInstaller.quarantineDamagedPendingLinks(in: storeDir)
-    let quarantinedContent = try String(contentsOf: quarantinedPending, encoding: .utf8)
+    // 警告表示中に正常ファイルへ差し替わった場合は保全せず読み込みをやり直せる
+    try fm.removeItem(at: pendingFile)
+    try UpdateInstaller.savePendingLinks([linkB], in: storeDir)
     check(
-        !fm.fileExists(atPath: pendingFile.path) && fm.fileExists(atPath: quarantinedPending.path)
-            && quarantinedContent == "{broken json",
-        "破損した保留 URL ファイルを別名で保全して元の内容を維持")
-    try UpdateInstaller.savePendingLinks([linkA], in: storeDir)
-    check((try UpdateInstaller.consumePendingLinks(in: storeDir)) == [linkA], "破損ファイル保全後は新規保存と復元を再開できる")
-    try fm.removeItem(at: quarantinedPending)
+        (try UpdateInstaller.quarantineDamagedPendingLinks(in: storeDir, expecting: damagedIdentity)) == nil,
+        "正常ファイルへ置き換わっていた場合は別名保全をスキップして nil を返す")
+    check((try UpdateInstaller.consumePendingLinks(in: storeDir)) == [linkB], "差し替わった正常ファイルから URL を復元できる")
+
+    // 同じ破損ファイルのままなら別名で保全して今後の保存を再開できる
+    try Data("{broken json".utf8).write(to: pendingFile)
+    var secondDamagedIdentity: FileIdentity?
+    do {
+        _ = try UpdateInstaller.consumePendingLinks(in: storeDir)
+        check(false, "再度破損した保留 URL ファイルは失敗する")
+    } catch let error as PendingLinksError {
+        if case .damaged(_, let identity) = error { secondDamagedIdentity = identity }
+    }
+    if let quarantinedPending = try UpdateInstaller.quarantineDamagedPendingLinks(
+        in: storeDir, expecting: secondDamagedIdentity)
+    {
+        let quarantinedContent = try String(contentsOf: quarantinedPending, encoding: .utf8)
+        check(
+            !fm.fileExists(atPath: pendingFile.path) && fm.fileExists(atPath: quarantinedPending.path)
+                && quarantinedContent == "{broken json",
+            "同じ破損ファイルだけ別名で保全して元の内容を維持")
+        try UpdateInstaller.savePendingLinks([linkA], in: storeDir)
+        check((try UpdateInstaller.consumePendingLinks(in: storeDir)) == [linkA], "破損ファイル保全後は新規保存と復元を再開できる")
+        try fm.removeItem(at: quarantinedPending)
+    } else {
+        check(false, "同じ破損ファイルの別名保全に成功する")
+    }
 
     // 引き継ぎファイルを読めても削除できなければ removalFailed エラーを返し、破損扱いせず再試行可能にする
     let roPendingStore = work.appendingPathComponent("ReadOnlyPendingStore", isDirectory: true)
@@ -1137,6 +1161,45 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     try fm.removeItem(at: targetApp)
     try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
 
+    // 新版の起動成功中に退避先 incoming が別アプリへ差し替わっていた場合は削除しない
+    let (tamperedSuccessStaging, tamperedSuccessLock) = try UpdateInstaller.makeOwnedStagingRoot(in: storeDir)
+    let tamperedSuccessStagedApp = tamperedSuccessStaging.appendingPathComponent("Nagi.app", isDirectory: true)
+    try makeMockApp(at: tamperedSuccessStagedApp, version: "0.2.0", marker: "new-version")
+    tamperedSuccessLock.release()
+    try UpdateInstaller.replaceBundleAndRelaunch(
+        stagedApp: tamperedSuccessStagedApp,
+        targetApp: targetApp,
+        stagingRoot: tamperedSuccessStaging,
+        expectedVersion: v020!,
+        installLockURL: lockURL,
+        supportsSwapRenaming: { _ in true },
+        copyBundle: { src, dst in try fm.copyItem(at: src, to: dst) },
+        verifyIncoming: { _, _, _ in },
+        swapBundles: portableSwapDirectories,
+        relaunch: { _ in
+            if let backup = (try? fm.contentsOfDirectory(atPath: installDir.path))?
+                .first(where: { $0.hasPrefix(".Nagi.update-") })
+            {
+                let backupPath = installDir.appendingPathComponent(backup, isDirectory: true)
+                try? fm.removeItem(at: backupPath)
+                try? fm.copyItem(at: externalApp, to: backupPath)
+            }
+            return true
+        })
+    let keptAfterTamperedSuccess = try fm.contentsOfDirectory(atPath: installDir.path).filter {
+        $0.hasPrefix(".Nagi.update-")
+    }
+    check(keptAfterTamperedSuccess.count == 1, "起動成功後に退避先が別アプリへ差し替わっていた場合は削除しない")
+    let keptTamperedSuccessMarker = try String(
+        contentsOf: installDir.appendingPathComponent(keptAfterTamperedSuccess[0])
+            .appendingPathComponent("Contents/marker.txt"), encoding: .utf8)
+    check(keptTamperedSuccessMarker == "external-0.3.0", "起動成功後に差し替わった外部アプリを損なわず保持")
+    for leftover in keptAfterTamperedSuccess {
+        try fm.removeItem(at: installDir.appendingPathComponent(leftover))
+    }
+    try fm.removeItem(at: targetApp)
+    try makeMockApp(at: targetApp, version: "0.1.0", marker: "old-version")
+
     // 新版の起動失敗かつ復元 swap も失敗した場合は旧版バックアップを消さずに保持する
     let swapAttempts = LockedState(0)
     do {
@@ -1469,6 +1532,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     } else {
         check(false, "検証失敗時は failed 状態へ遷移")
     }
+    check(updater.waitForBackgroundCleanup(timeout: 5), "準備失敗時のステージング回収が完了する")
     let remainingAfterFail = try fm.contentsOfDirectory(
         atPath: UpdateInstaller.updatesDirectory(in: updaterStore).path)
     check(!remainingAfterFail.contains(where: { $0.hasPrefix("staging-") }), "準備失敗時に一時フォルダを削除")
@@ -1491,6 +1555,7 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     updater.cancelPendingRestart()
     updater.discardPreparedUpdate()
     check(updater.phase == .available(parsed), "準備済みの破棄で available へ戻る")
+    check(updater.waitForBackgroundCleanup(timeout: 5), "破棄に伴うステージングの物理削除が完了する")
     let afterDiscard = try fm.contentsOfDirectory(
         atPath: UpdateInstaller.updatesDirectory(in: updaterStore).path)
     check(!afterDiscard.contains(where: { $0.hasPrefix("staging-") }), "破棄時に一時フォルダを削除")
@@ -1502,19 +1567,32 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     let consumed = updater.consumePendingInstall()
     check(consumed?.release == parsed && updater.consumePendingInstall() == nil, "適用予約を 1 度だけ取り出す")
     if let consumed {
-        // ヘルパーが .helper.lock を保持している間は discardAbortedInstall でもステージングを削除しない
+        // ヘルパーが .helper.lock を保持している間は discardAbortedInstall でも削除せず、未回収追跡にも入れない
         let helperHolding = FileLock.acquireExclusiveNonBlocking(
             at: UpdateInstaller.helperLockURL(in: consumed.stagingRoot))
         check(helperHolding != nil, "中止時のヘルパーロック検証用リースを取得")
         updater.discardAbortedInstall(consumed)
         check(
-            fm.fileExists(atPath: consumed.stagingRoot.path),
-            "ヘルパーが .helper.lock を保持している間は discardAbortedInstall で削除しない")
+            fm.fileExists(atPath: consumed.stagingRoot.path)
+                && updater.pendingCleanupStagingRoots().isEmpty,
+            "ヘルパーが .helper.lock を保持している間は所有権を維持して削除も回収予約もしない")
         helperHolding?.release()
+        // 非空の mount があると削除に失敗し、回収対象として追跡に残る
+        let stuckMount = consumed.stagingRoot.appendingPathComponent("mount", isDirectory: true)
+        try fm.createDirectory(at: stuckMount, withIntermediateDirectories: false)
+        let stuckFile = stuckMount.appendingPathComponent("busy")
+        try Data("busy".utf8).write(to: stuckFile)
         updater.discardAbortedInstall(consumed)
         check(
-            !fm.fileExists(atPath: consumed.stagingRoot.path),
-            "ヘルパーのロック解放後は discardAbortedInstall で安全に削除")
+            fm.fileExists(atPath: consumed.stagingRoot.path)
+                && updater.pendingCleanupStagingRoots().contains(where: { $0.path == consumed.stagingRoot.path }),
+            "削除できなかった未所有ステージングは回収対象として追跡に残す")
+        try fm.removeItem(at: stuckFile)
+        updater.discardAbortedInstall(consumed)
+        check(
+            !fm.fileExists(atPath: consumed.stagingRoot.path)
+                && updater.pendingCleanupStagingRoots().isEmpty,
+            "削除成功後は追跡からも解除する")
     }
 
     // 最新版チェックと手動エラー

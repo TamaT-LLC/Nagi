@@ -493,10 +493,12 @@ final class StagingHandoff: @unchecked Sendable {
 
     private let lock = NSLock()
     private let cleanupGroup: DispatchGroup
+    private let tracker: InFlightStagingTracker?
     private var state: State = .active
 
-    init(cleanupGroup: DispatchGroup = DispatchGroup()) {
+    init(cleanupGroup: DispatchGroup = DispatchGroup(), tracker: InFlightStagingTracker? = nil) {
         self.cleanupGroup = cleanupGroup
+        self.tracker = tracker
     }
 
     /// ワーカー成功時に所有権を保留状態へ移す。すでにキャンセル済みなら false を返し、ワーカー側で即時削除させる。
@@ -535,7 +537,12 @@ final class StagingHandoff: @unchecked Sendable {
         lock.unlock()
         if let (root, ownerLock) = unclaimed {
             defer { cleanupGroup.leave() }
-            _ = UpdateInstaller.removeOwnedStagingIfUnmounted(root, detachIfNeeded: false)
+            let removed = UpdateInstaller.removeOwnedStagingIfUnmounted(root, detachIfNeeded: false)
+            if removed {
+                tracker?.remove(root)
+            } else {
+                tracker?.insert(root)
+            }
             ownerLock.release()
         }
     }
@@ -815,8 +822,8 @@ final class AppUpdater: ObservableObject {
         let token = UUID()
         let cancelToken = CancelToken()
         let cleanupGroup = workerCleanupGroup
-        let handoff = StagingHandoff(cleanupGroup: cleanupGroup)
         let tracker = inFlightStaging
+        let handoff = StagingHandoff(cleanupGroup: cleanupGroup, tracker: tracker)
         let store = storeDirectory
         operationID = token
         activeCancelToken = cancelToken
@@ -855,12 +862,15 @@ final class AppUpdater: ObservableObject {
             var handedOff = false
             defer {
                 if !handedOff {
+                    var removed = true
                     if let root = stagingRoot {
-                        _ = UpdateInstaller.removeOwnedStagingIfUnmounted(root)
+                        removed = UpdateInstaller.removeOwnedStagingIfUnmounted(root)
                     }
                     ownerLock?.release()
-                }
-                if let root = stagingRoot {
+                    if let root = stagingRoot, removed {
+                        tracker.remove(root)
+                    }
+                } else if let root = stagingRoot {
                     tracker.remove(root)
                 }
                 cleanupGroup.leave()
@@ -978,15 +988,22 @@ final class AppUpdater: ObservableObject {
         if case .readyToInstall(let prepared) = phase {
             preparedOwnerLock?.release()
             preparedOwnerLock = nil
-            let removed = UpdateInstaller.detachAndRemoveUnownedStaging(
-                prepared.stagingRoot, detachIfNeeded: false)
-            if !removed {
-                let root = prepared.stagingRoot
+            let root = prepared.stagingRoot
+            let removed = UpdateInstaller.detachAndRemoveUnownedStaging(root, detachIfNeeded: false)
+            if removed {
+                inFlightStaging.remove(root)
+            } else {
+                let tracker = inFlightStaging
                 let cleanupGroup = workerCleanupGroup
+                tracker.insert(root)
                 cleanupGroup.enter()
                 Task.detached(priority: .utility) {
                     defer { cleanupGroup.leave() }
-                    _ = UpdateInstaller.detachAndRemoveUnownedStaging(root)
+                    if UpdateInstaller.detachAndRemoveUnownedStaging(root)
+                        || UpdateInstaller.isStagingInUse(root)
+                    {
+                        tracker.remove(root)
+                    }
                 }
             }
             preparedForInstall = nil
@@ -999,8 +1016,13 @@ final class AppUpdater: ObservableObject {
     func discardAbortedInstall(_ prepared: PreparedUpdate) {
         preparedOwnerLock?.release()
         preparedOwnerLock = nil
-        // ヘルパーがすでに .helper.lock を保持している場合は削除せず、ヘルパー終了後や次回起動時の掃除に委ねる。
-        _ = UpdateInstaller.detachAndRemoveUnownedStaging(prepared.stagingRoot)
+        let root = prepared.stagingRoot
+        // ヘルパーがすでに .helper.lock を保持している場合は所有権を尊重して削除しない。
+        if UpdateInstaller.detachAndRemoveUnownedStaging(root) {
+            inFlightStaging.remove(root)
+        } else if !UpdateInstaller.isStagingInUse(root) {
+            inFlightStaging.insert(root)
+        }
     }
 
     func cancelPendingRestart() {

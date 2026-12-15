@@ -336,10 +336,10 @@ enum CodeSignatureInspector {
     }
 
     enum FileReadResult {
-        case success(Data)
+        case success(Data, FileIdentity)
         case notFound
-        case notRegularFile
-        case tooLarge
+        case notRegularFile(FileIdentity?)
+        case tooLarge(FileIdentity?)
         case readFailed
     }
 
@@ -347,24 +347,25 @@ enum CodeSignatureInspector {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else {
             if errno == ENOENT { return .notFound }
-            if errno == ELOOP { return .notRegularFile }
+            if errno == ELOOP { return .notRegularFile(FileIdentity.capture(at: url)) }
             return .readFailed
         }
         defer { close(fd) }
         var st = stat()
         guard fstat(fd, &st) == 0 else { return .readFailed }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { return .notRegularFile }
-        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else { return .tooLarge }
+        let identity = FileIdentity(st)
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return .notRegularFile(identity) }
+        guard st.st_size >= 0, st.st_size <= Int64(maxBytes) else { return .tooLarge(identity) }
         var data = Data()
         data.reserveCapacity(min(Int(st.st_size), maxBytes))
         var buffer = [UInt8](repeating: 0, count: 16_384)
         while true {
             let count = read(fd, &buffer, buffer.count)
             if count > 0 {
-                if data.count + count > maxBytes { return .tooLarge }
+                if data.count + count > maxBytes { return .tooLarge(identity) }
                 data.append(contentsOf: buffer[..<count])
             } else if count == 0 {
-                return .success(data)
+                return .success(data, identity)
             } else if errno == EINTR {
                 continue
             } else {
@@ -384,7 +385,7 @@ enum CodeSignatureInspector {
     static func readBundleInfoWithData(at appURL: URL) -> BundleInfo? {
         guard isRealDirectory(appURL) else { return nil }
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
-        guard case .success(let data) = readRegularFile(at: plistURL, maxBytes: 1_048_576),
+        guard case .success(let data, _) = readRegularFile(at: plistURL, maxBytes: 1_048_576),
             !data.isEmpty,
             let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
             let bundleID = plist["CFBundleIdentifier"] as? String,
@@ -645,6 +646,30 @@ struct TargetSnapshot: Equatable {
     }
 }
 
+struct FileIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modifiedSec: Int
+    let modifiedNsec: Int
+    let mode: mode_t
+
+    init(_ st: stat) {
+        self.device = st.st_dev
+        self.inode = st.st_ino
+        self.size = st.st_size
+        self.modifiedSec = st.st_mtimespec.tv_sec
+        self.modifiedNsec = st.st_mtimespec.tv_nsec
+        self.mode = st.st_mode
+    }
+
+    static func capture(at url: URL) -> FileIdentity? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        return FileIdentity(st)
+    }
+}
+
 struct DirectoryIdentity: Equatable {
     let device: dev_t
     let inode: ino_t
@@ -658,12 +683,12 @@ struct DirectoryIdentity: Equatable {
 
 enum PendingLinksError: LocalizedError, Equatable {
     case unreadable(String)
-    case damaged(String)
+    case damaged(String, expectedIdentity: FileIdentity?)
     case removalFailed(String)
 
     var errorDescription: String? {
         switch self {
-        case .unreadable(let message), .damaged(let message), .removalFailed(let message):
+        case .unreadable(let message), .damaged(let message, _), .removalFailed(let message):
             return message
         }
     }
@@ -766,7 +791,7 @@ enum UpdateInstaller {
             throw UpdateError.installFailed("保留中の URL の保存サイズが上限を超えています。")
         case .readFailed:
             throw UpdateError.installFailed("保留中の URL ファイルを読み取れませんでした。")
-        case .success(let existingData):
+        case .success(let existingData, _):
             let existing = try JSONDecoder().decode([String].self, from: existingData)
             merged.append(contentsOf: existing.compactMap { Address.web($0)?.absoluteString })
         }
@@ -794,18 +819,20 @@ enum UpdateInstaller {
         switch CodeSignatureInspector.readRegularFile(at: file, maxBytes: maxPendingLinksBytes) {
         case .notFound:
             return []
-        case .notRegularFile:
-            throw PendingLinksError.damaged("保留中の URL ファイルが不正なため読み込めませんでした。")
-        case .tooLarge:
-            throw PendingLinksError.damaged("保留中の URL ファイルが上限サイズを超えているため読み込めませんでした。")
+        case .notRegularFile(let identity):
+            throw PendingLinksError.damaged("保留中の URL ファイルが不正なため読み込めませんでした。", expectedIdentity: identity)
+        case .tooLarge(let identity):
+            throw PendingLinksError.damaged(
+                "保留中の URL ファイルが上限サイズを超えているため読み込めませんでした。", expectedIdentity: identity)
         case .readFailed:
             throw PendingLinksError.unreadable("保留中の URL ファイルを読み取れませんでした。")
-        case .success(let data):
+        case .success(let data, let identity):
             let strings: [String]
             do {
                 strings = try JSONDecoder().decode([String].self, from: data)
             } catch {
-                throw PendingLinksError.damaged("保留中の URL ファイルの形式が正しくないため読み込めませんでした。")
+                throw PendingLinksError.damaged(
+                    "保留中の URL ファイルの形式が正しくないため読み込めませんでした。", expectedIdentity: identity)
             }
             let urls = strings.compactMap { Address.web($0) }
             // 正常に削除できた場合だけ URL を返し、削除失敗時は重複起動を防ぐためエラーとする。
@@ -818,11 +845,17 @@ enum UpdateInstaller {
         }
     }
 
-    static func quarantineDamagedPendingLinks(in storeDirectory: URL) throws -> URL {
+    /// 破損と判定したファイルがそのまま残っている場合だけ別名へ退避し、差し替わっていた場合は nil を返す。
+    static func quarantineDamagedPendingLinks(
+        in storeDirectory: URL, expecting expectedIdentity: FileIdentity?
+    ) throws -> URL? {
         let source = pendingLinksURL(in: storeDirectory)
         let dir = source.deletingLastPathComponent()
         guard CodeSignatureInspector.isRealDirectory(dir) else {
             throw UpdateError.installFailed("アップデート用フォルダが見つかりません。")
+        }
+        guard let expectedIdentity, FileIdentity.capture(at: source) == expectedIdentity else {
+            return nil
         }
         let stamp = Int(Date().timeIntervalSince1970)
         let token = String(UUID().uuidString.prefix(8))
@@ -952,7 +985,7 @@ enum UpdateInstaller {
 
     static func consumeLastFailure(in storeDirectory: URL) -> String? {
         let file = lastFailureURL(in: storeDirectory)
-        guard case .success(let data) = CodeSignatureInspector.readRegularFile(at: file, maxBytes: 4096) else {
+        guard case .success(let data, _) = CodeSignatureInspector.readRegularFile(at: file, maxBytes: 4096) else {
             return nil
         }
         try? FileManager.default.removeItem(at: file)
@@ -1421,7 +1454,13 @@ enum UpdateInstaller {
                 changedExternallyMessage: "新しい Nagi を起動できませんでしたが、別の処理がアプリを変更していたため現在のアプリを保持しました。",
                 failedMessage: "新しい Nagi を起動できず、元のバージョンへの自動復元にも失敗しました。")
         }
-        try? fm.removeItem(at: incoming)
+        if DirectoryIdentity.capture(at: incoming) == swappedOutIdentity,
+            TargetSnapshot.capture(at: incoming) == expectedTarget
+        {
+            try? fm.removeItem(at: incoming)
+        } else if CodeSignatureInspector.isRealDirectory(incoming) {
+            fputs("退避先が変更されていたため削除をスキップしました: \(incoming.path)\n", stderr)
+        }
         if stagingRoot.lastPathComponent.hasPrefix("staging-"),
             stagingRoot.deletingLastPathComponent().lastPathComponent == "Updates"
         {

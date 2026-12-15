@@ -102,7 +102,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 let path = UpdateInstaller.pendingLinksURL(in: store.directory).path
                 let alert = NSAlert()
                 alert.alertStyle = .warning
-                if case .damaged = pendingError {
+                if case .damaged(_, let expectedIdentity) = pendingError {
                     alert.messageText = "引き継いだ外部リンクを読み込めませんでした"
                     alert.informativeText =
                         detail
@@ -115,7 +115,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                     if response == .alertFirstButtonReturn { continue }
                     if response == .alertSecondButtonReturn {
                         do {
-                            let backup = try UpdateInstaller.quarantineDamagedPendingLinks(in: store.directory)
+                            guard
+                                let backup = try UpdateInstaller.quarantineDamagedPendingLinks(
+                                    in: store.directory, expecting: expectedIdentity)
+                            else {
+                                // 警告表示中にファイルが置き換わっていたため保全せず読み込みをやり直す。
+                                continue
+                            }
                             let info = NSAlert()
                             info.alertStyle = .informational
                             info.messageText = "破損したファイルを別名で保全しました"
@@ -310,7 +316,11 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     func discardAbortedUpdate(_ prepared: PreparedUpdate) {
-        browser?.updater.discardAbortedInstall(prepared)
+        guard let updater = browser?.updater else { return }
+        updater.discardAbortedInstall(prepared)
+        for stagingRoot in updater.pendingCleanupStagingRoots() {
+            _ = UpdateInstaller.launchCleanupHelper(stagingRoot: stagingRoot)
+        }
     }
 
     func waitForUpdaterCleanup() {
