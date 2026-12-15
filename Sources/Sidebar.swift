@@ -25,6 +25,7 @@ struct IconButton: View {
 
 struct Sidebar: View {
     @ObservedObject var browser: Browser
+    var floating = false
     @State private var hidden = Set<String>()
     @State private var expanded = Set<String>()
     @State private var height: CGFloat = 720
@@ -33,7 +34,11 @@ struct Sidebar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
+                Color.clear.frame(width: 72, height: 45).background(DragRegion())
+                IconButton("sidebar.left", floating ? "サイドバーを固定表示  ⌘S" : "サイドバーを隠す  ⌘S") {
+                    browser.toggleSidebar()
+                }
                 Spacer().frame(height: 45).background(DragRegion())
                 if current.github {
                     if browser.fetching {
@@ -48,7 +53,7 @@ struct Sidebar: View {
                     }
                 }
                 IconButton("slider.horizontal.3", "スペースの設定  ⌘,") { browser.panel = .editSpace }
-            }.padding(.trailing, 12).frame(height: 49)
+            }.padding(.horizontal, 12).frame(height: 49)
             Button {
                 browser.panel = .spaces
             } label: {
@@ -73,25 +78,13 @@ struct Sidebar: View {
                 .bottom, 10)
             BookmarkTree(browser: browser, height: height).id(current.id)
                 .padding(.horizontal, 12).padding(.bottom, 8)
-            Button {
-                browser.newTab()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "plus").font(.system(size: 14, weight: .medium))
-                    Text("新しいタブ").font(.system(size: 13, weight: .medium))
-                    Spacer()
-                    Text("⌘ T").font(.system(size: 11, weight: .medium)).opacity(0.7)
-                }.padding(.horizontal, 12).frame(height: 36)
-                    .background(.white.opacity(0.115), in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.07)))
-                    .contentShape(Rectangle())
-            }.buttonStyle(.plain).padding(.horizontal, 12).padding(.bottom, 10)
+            Rectangle().fill(.white.opacity(0.11)).frame(height: 1).padding(.horizontal, 14)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         if current.github { pulls }
                         let normal = current.tabs.filter(\.regular)
-                        section("タブ", "square.on.square", normal.count)
+                        tabSection(normal.count)
                             .sidebarItem(.tabHeading)
                         if !hidden.contains("タブ") {
                             tabs(normal)
@@ -115,7 +108,7 @@ struct Sidebar: View {
             }
             footer
         }
-        .frame(width: 268)
+        .frame(width: SidebarReveal.sidebarWidth)
         .onGeometryChange(for: CGFloat.self) {
             $0.size.height
         } action: {
@@ -153,6 +146,29 @@ struct Sidebar: View {
     private func chevron(_ key: String) -> some View {
         Image(systemName: hidden.contains(key) ? "chevron.right" : "chevron.down")
             .font(.system(size: 9, weight: .semibold)).frame(width: 12)
+    }
+
+    private func tabSection(_ count: Int) -> some View {
+        HStack(spacing: 3) {
+            Button {
+                toggle("タブ")
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "square.on.square").frame(width: 14)
+                    Text("タブ")
+                    Text(String(count)).monospacedDigit().padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(.white.opacity(0.09), in: Capsule())
+                    chevron("タブ")
+                    Spacer(minLength: 0)
+                }.padding(.leading, 9).frame(height: 29).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            IconButton("plus", "新しいタブ  ⌘T", size: 23) {
+                hidden.remove("タブ")
+                browser.newTab()
+            }
+        }
+        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white.opacity(0.78))
+        .padding(.trailing, 2).padding(.top, 9)
     }
 
     private func section(_ label: String, _ icon: String, _ count: Int) -> some View {

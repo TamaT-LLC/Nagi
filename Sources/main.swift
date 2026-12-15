@@ -5,6 +5,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     private let store: SessionStore
     private var browser: Browser?
     private var window: NSWindow?
+    private var sidebarHover: SidebarHoverController?
     private var actions: [() -> Void] = []
     private var keyMonitor: Any?
     private var pendingLinks = [URL]()
@@ -70,9 +71,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         window.center()
         window.setFrameAutosaveName("NagiWindow")
         window.delegate = self
+        window.acceptsMouseMovedEvents = true
         let content = NSHostingView(rootView: BrowserWindow(browser: model))
         content.sizingOptions = []
-        window.contentView = content
+        let overlay = OverlayHostingView(rootView: FloatingSidebarView(browser: model))
+        overlay.sizingOptions = []
+        overlay.wantsLayer = true
+        overlay.layer?.backgroundColor = .clear
+        overlay.isInteractive = { [weak model] in
+            guard let model else { return false }
+            return model.isSidebarPeeking && !model.sidebar && !model.fullScreen
+        }
+        let hostView = BrowserHostView(mainView: content, overlayView: overlay)
+        window.contentView = hostView
+        sidebarHover = SidebarHoverController(window: window, hostView: hostView, browser: model)
         menu(model)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -118,6 +130,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
                 model.endFind()
                 return nil
             }
+            if event.keyCode == 53 && model.isSidebarPeeking {
+                model.dismissSidebarPeek()
+                return nil
+            }
             return event
         }
     }
@@ -155,6 +171,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     func windowDidEndSheet(_ notification: Notification) {
         DispatchQueue.main.async { [weak self] in
+            self?.sidebarHover?.refreshState()
             self?.browser?.continueSpaceRemoval()
             self?.openPendingLinks()
         }
@@ -261,7 +278,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         add(view, "履歴", "y") { b.manage("chrome://history/") }
         add(view, "閲覧データを削除…", "") { b.manage("chrome://settings/clearBrowserData") }
         add(view, "開発者ツール", "i", [.command, .option]) { b.page?.showInspector() }
-        add(view, "サイドバーを切り替える", "s") { b.sidebar.toggle() }
+        add(view, "サイドバーを切り替える", "s") { b.toggleSidebar() }
         view.addItem(.separator())
         add(view, "拡大", "+") { b.page?.zoom(1) }
         add(view, "縮小", "-") { b.page?.zoom(-1) }
@@ -326,6 +343,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
     }
 
     func finish() {
+        sidebarHover?.stop()
+        sidebarHover = nil
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil

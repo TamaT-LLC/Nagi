@@ -137,8 +137,10 @@ private struct NavigationBar: View {
     var address: String { browser.tab?.address ?? "" }
     var body: some View {
         HStack(spacing: 4) {
-            if !browser.sidebar { Color.clear.frame(width: 72) }
-            IconButton("sidebar.left", "サイドバーを切り替える  ⌘S") { browser.sidebar.toggle() }
+            if !browser.sidebar {
+                Color.clear.frame(width: 72, height: 45).background(DragRegion())
+                IconButton("sidebar.left", "サイドバーを表示  ⌘S") { browser.toggleSidebar() }
+            }
             PageControls(browser: browser, homeRequest: browser.homeRequest, spaceID: browser.space.id) {
                 if let item = browser.tab {
                     let saved = browser.space.bookmark(at: item.address) != nil
@@ -219,7 +221,11 @@ struct BrowserWindow: View {
     @ObservedObject var browser: Browser
     var body: some View {
         HStack(spacing: 0) {
-            if browser.sidebar && !browser.fullScreen { Sidebar(browser: browser) }
+            if browser.sidebar && !browser.fullScreen {
+                Sidebar(browser: browser)
+                    .transition(.move(edge: .leading))
+                    .zIndex(1)
+            }
             VStack(spacing: 0) {
                 if !browser.fullScreen {
                     NavigationBar(browser: browser, defaultBrowser: browser.defaultBrowser)
@@ -241,6 +247,7 @@ struct BrowserWindow: View {
                 }
             }
         }
+        .animation(browser.animateSidebarTransition ? .easeOut(duration: 0.2) : nil, value: browser.sidebar)
         .ignoresSafeArea().disabled(browser.busy)
         .sheet(item: $browser.panel) { panel in
             switch panel {

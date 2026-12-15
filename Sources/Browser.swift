@@ -56,7 +56,16 @@ struct Download: Identifiable {
     @Published private(set) var fetching = false
     @Published private(set) var githubError: String?
     @Published var panel: Panel?
-    @Published var sidebar = true
+    @Published var sidebar = UserDefaults.standard.object(forKey: "showSidebar") as? Bool ?? true {
+        didSet {
+            guard sidebar != oldValue else { return }
+            UserDefaults.standard.set(sidebar, forKey: "showSidebar")
+            if sidebar { isSidebarPeeking = false }
+            onSidebarDockedChanged?(sidebar)
+        }
+    }
+    @Published private(set) var isSidebarPeeking = false
+    @Published private(set) var animateSidebarTransition = true
     @Published var locationRequest = 0
     @Published var homeRequest = 0
     @Published private(set) var movedBookmark: (id: UUID, request: UUID)?
@@ -105,6 +114,8 @@ struct Download: Identifiable {
     private var enteredFullScreen = false
     weak var window: NSWindow?
     var onStopped: (() -> Void)?
+    var onSidebarDockedChanged: ((Bool) -> Void)?
+    var onSidebarDismissRequest: (() -> Void)?
     var currentDownloads: [Download] { downloads.filter { $0.spaceID == space.id } }
     var fullScreen: Bool { fullScreenID != nil }
     var canImport: Bool {
@@ -849,12 +860,33 @@ struct Download: Identifiable {
         return true
     }
 
+    func toggleSidebar() {
+        let wasPeeking = isSidebarPeeking
+        animateSidebarTransition = !wasPeeking
+        if !sidebar { isSidebarPeeking = false }
+        sidebar.toggle()
+    }
+
+    func setSidebarPeeking(_ value: Bool) {
+        let target = value && !sidebar && !fullScreen && !busy && panel == nil
+        guard isSidebarPeeking != target else { return }
+        isSidebarPeeking = target
+    }
+
+    func dismissSidebarPeek() {
+        if let handler = onSidebarDismissRequest {
+            handler()
+        } else if isSidebarPeeking {
+            isSidebarPeeking = false
+        }
+    }
+
     func togglePin() {
         guard let tab else {
             panel = .newPin
             return
         }
-        if assign(tab.id, pinned: !tab.pinned), !sidebar {
+        if assign(tab.id, pinned: !tab.pinned), !sidebar, !isSidebarPeeking {
             toast(tab.pinned ? "ピン留めを解除しました" : "このスペースにピン留めしました")
         }
     }
