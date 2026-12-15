@@ -213,7 +213,9 @@ final class SidebarHoverController {
 
         eventMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [
-                .mouseMoved, .leftMouseDragged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp,
+                .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                .leftMouseUp, .rightMouseUp, .otherMouseUp,
             ]
         ) { [weak self] event in
             self?.handleEvent(event)
@@ -298,13 +300,13 @@ final class SidebarHoverController {
         let buttonsPressed = NSEvent.pressedMouseButtons != 0
 
         switch event.type {
-        case .mouseMoved, .leftMouseDragged:
+        case .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
             if event.window === window {
                 let point = hostView.convert(event.locationInWindow, from: nil)
                 reveal.setWindowActive(window.isKeyWindow && NSApp.isActive, pointer: point, in: bounds)
                 reveal.setBlocked(computeBlocked())
                 reveal.pointerMoved(to: point, in: bounds, buttonsPressed: buttonsPressed)
-            } else if event.type == .mouseMoved && !reveal.menuTracking {
+            } else if !reveal.menuTracking {
                 reveal.pointerExitedWindow(buttonsPressed: buttonsPressed)
             }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
@@ -315,7 +317,7 @@ final class SidebarHoverController {
             } else if reveal.peeking && !reveal.menuTracking {
                 reveal.pointerDown(at: CGPoint(x: -1, y: -1), in: bounds, isPrimary: false)
             }
-        case .leftMouseUp:
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             let point: CGPoint
             if event.window === window {
                 point = hostView.convert(event.locationInWindow, from: nil)
@@ -323,7 +325,8 @@ final class SidebarHoverController {
                 let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
                 point = hostView.convert(windowPoint, from: nil)
             }
-            reveal.pointerUp(at: point, in: bounds)
+            reveal.pointerUp(
+                at: point, in: bounds, isPrimary: event.type == .leftMouseUp, buttonsPressed: buttonsPressed)
         default:
             break
         }

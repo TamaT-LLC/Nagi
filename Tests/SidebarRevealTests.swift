@@ -83,10 +83,21 @@ func checkSidebarReveal(_ check: (Bool, String) -> Void) {
     reveal.pointerExitedWindow(buttonsPressed: false)
     check(!reveal.draggingInSidebar && reveal.pendingTimer == .hide, "ボタンを放してウインドウ外へ出た時は残留ドラッグを解除して閉じる")
 
-    // 右クリックメニュー展開中はカーソルが外に出ても、非アクティブになっても閉じない
+    // 右クリック・中クリックで外へドラッグ・解放した場合は非表示予約する（左ドラッグ保護は維持）
     reveal.pointerMoved(to: CGPoint(x: 100, y: 400), in: bounds, buttonsPressed: false)
     reveal.pointerDown(at: CGPoint(x: 100, y: 400), in: bounds, isPrimary: false)
-    check(!reveal.draggingInSidebar, "右クリックではドラッグ保護を立てない")
+    check(!reveal.draggingInSidebar, "右クリック・中クリックではドラッグ保護を立てない")
+    reveal.pointerMoved(to: CGPoint(x: 340, y: 400), in: bounds, buttonsPressed: true)
+    check(reveal.pendingTimer == .hide, "非主ボタンのドラッグでサイドバー外に出たら非表示予約する")
+    reveal.pointerMoved(to: CGPoint(x: 100, y: 400), in: bounds, buttonsPressed: true)
+    check(reveal.pendingTimer == .none, "サイドバー内に戻すと非表示予約を取り消す")
+    reveal.pointerUp(at: CGPoint(x: 340, y: 400), in: bounds, isPrimary: false, buttonsPressed: false)
+    check(reveal.pendingTimer == .hide, "非主ボタンをサイドバー外で放した場合も非表示予約する")
+    reveal.pointerMoved(to: CGPoint(x: 100, y: 400), in: bounds, buttonsPressed: false)
+    reveal.pointerDown(at: CGPoint(x: 100, y: 400), in: bounds, isPrimary: true)
+    reveal.pointerUp(at: CGPoint(x: 340, y: 400), in: bounds, isPrimary: false, buttonsPressed: true)
+    check(reveal.draggingInSidebar && reveal.pendingTimer == .none, "左ドラッグ中に非主ボタンを放しても左ドラッグ保護を維持する")
+    reveal.pointerUp(at: CGPoint(x: 100, y: 400), in: bounds, isPrimary: true, buttonsPressed: false)
     reveal.setMenuTracking(true)
     reveal.pointerMoved(to: CGPoint(x: 340, y: 400), in: bounds, buttonsPressed: false)
     reveal.setWindowActive(false)

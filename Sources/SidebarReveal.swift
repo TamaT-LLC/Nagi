@@ -172,13 +172,14 @@ struct SidebarReveal: Equatable {
         }
     }
 
-    mutating func pointerUp(at point: CGPoint, in bounds: CGRect) {
-        let wasDragging = draggingInSidebar
-        draggingInSidebar = false
-        guard wasDragging, !docked, !blocked, windowActive, !menuTracking else { return }
-        if peeking {
-            pointerMoved(to: point, in: bounds, buttonsPressed: false)
+    mutating func pointerUp(
+        at point: CGPoint, in bounds: CGRect, isPrimary: Bool = true, buttonsPressed: Bool = false
+    ) {
+        if isPrimary || !buttonsPressed {
+            draggingInSidebar = false
         }
+        guard !docked, !blocked, windowActive, !menuTracking, peeking else { return }
+        pointerMoved(to: point, in: bounds, buttonsPressed: buttonsPressed)
     }
 
     mutating func dismissPeek(pointer: CGPoint? = nil, in bounds: CGRect = .zero) {
