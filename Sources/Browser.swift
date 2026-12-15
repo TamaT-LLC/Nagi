@@ -116,6 +116,7 @@ struct Download: Identifiable {
     @Published private(set) var fullScreenID: UUID?
     private var enteredFullScreen = false
     weak var window: NSWindow?
+    var onBeforeRestartShutdown: (() throws -> Void)?
     var onStopped: ((PreparedUpdate?) -> Void)?
     private var restartAfterShutdown = false
     private var pendingUpdateRestart = false
@@ -385,6 +386,18 @@ struct Download: Identifiable {
                 guard self.failure.isEmpty else {
                     self.cancelBatch()
                     return
+                }
+                if self.restartAfterShutdown, let prepareRestart = self.onBeforeRestartShutdown {
+                    do {
+                        try prepareRestart()
+                    } catch {
+                        let reason =
+                            (error as? LocalizedError)?.errorDescription
+                            ?? "外部リンクを保存できなかったため再起動を中止しました。"
+                        self.cancelBatch()
+                        self.toast(reason)
+                        return
+                    }
                 }
                 self.stopped = true
                 let prepared = self.restartAfterShutdown ? self.updater.consumePendingInstall() : nil

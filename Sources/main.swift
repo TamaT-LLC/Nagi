@@ -59,6 +59,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
             backing: .buffered, defer: false)
         self.window = window
         model.window = window
+        model.onBeforeRestartShutdown = { [weak self] in
+            try self?.persistPendingLinks()
+        }
         model.onStopped = { [weak self] prepared in
             self?.pendingUpdate = prepared
             self?.finish()
@@ -228,10 +231,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         return true
     }
 
-    func consumeRemainingLinks() -> [URL] {
-        let urls = pendingLinks
+    var hasRemainingLinks: Bool { !pendingLinks.isEmpty }
+
+    func persistPendingLinks() throws {
+        guard !pendingLinks.isEmpty else { return }
+        try UpdateInstaller.savePendingLinks(pendingLinks, in: store.directory)
         pendingLinks.removeAll()
-        return urls
     }
 
     func waitForUpdaterCleanup() {
@@ -419,11 +424,40 @@ MainActor.assumeIsolated {
         _ = store.retryRemovals()
         controller.waitForUpdaterCleanup()
         if let prepared = controller.pendingUpdate {
-            let remainingLinks = controller.consumeRemainingLinks()
-            if !remainingLinks.isEmpty {
-                UpdateInstaller.savePendingLinks(remainingLinks, in: store.directory)
+            var linksSaved = true
+            while controller.hasRemainingLinks {
+                do {
+                    try controller.persistPendingLinks()
+                    break
+                } catch {
+                    let detail =
+                        (error as? LocalizedError)?.errorDescription
+                        ?? "外部リンクを保存できませんでした。"
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "外部リンクを保存できないため再起動を続行できません"
+                    alert.informativeText = detail
+                    alert.addButton(withTitle: "再試行")
+                    alert.addButton(withTitle: "アップデートを中止")
+                    if alert.runModal() == .alertSecondButtonReturn {
+                        linksSaved = false
+                        UpdateInstaller.recordFailure(
+                            detail,
+                            to: UpdateInstaller.lastFailureURL(in: store.directory))
+                        break
+                    }
+                }
             }
-            if !UpdateInstaller.launchHelper(prepared: prepared, storeDirectory: store.directory) {
+            if !linksSaved {
+                if !UpdateInstaller.relaunchApplication(at: Bundle.main.bundleURL, newInstance: true) {
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "アップデートを中止しました"
+                    alert.informativeText = "Nagi を自動で再起動できなかったため、手動で Nagi を開き直してください。"
+                    alert.addButton(withTitle: "閉じる")
+                    alert.runModal()
+                }
+            } else if !UpdateInstaller.launchHelper(prepared: prepared, storeDirectory: store.directory) {
                 let message = "アップデート用のプロセスを起動できませんでした。"
                 UpdateInstaller.recordFailure(
                     message,

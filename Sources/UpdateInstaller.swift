@@ -620,28 +620,43 @@ enum UpdateInstaller {
         updatesDirectory(in: storeDirectory).appendingPathComponent("last-install-error.txt")
     }
 
+    static let maxPendingLinksBytes = 262_144
+
     static func pendingLinksURL(in storeDirectory: URL) -> URL {
         updatesDirectory(in: storeDirectory).appendingPathComponent("pending-links.json")
     }
 
-    static func savePendingLinks(_ urls: [URL], in storeDirectory: URL) {
-        let strings = urls.compactMap { Address.web($0.absoluteString)?.absoluteString }
-        guard !strings.isEmpty else { return }
-        guard (try? prepareUpdatesRoot(in: storeDirectory)) != nil else { return }
+    static func savePendingLinks(_ urls: [URL], in storeDirectory: URL) throws {
+        let sanitized = urls.compactMap { Address.web($0.absoluteString)?.absoluteString }
+        guard !sanitized.isEmpty else { return }
+        _ = try prepareUpdatesRoot(in: storeDirectory)
         let file = pendingLinksURL(in: storeDirectory)
-        if FileManager.default.fileExists(atPath: file.path) {
-            guard CodeSignatureInspector.isRealRegularFile(file) else { return }
+        var merged = [String]()
+        if (try? FileManager.default.attributesOfItem(atPath: file.path)) != nil {
+            guard CodeSignatureInspector.isRealRegularFile(file) else {
+                throw UpdateError.installFailed("保留中の URL を保存するファイルが不正です。")
+            }
+            let existingData = try Data(contentsOf: file)
+            guard existingData.count <= maxPendingLinksBytes else {
+                throw UpdateError.installFailed("保留中の URL の保存サイズが上限を超えています。")
+            }
+            let existing = try JSONDecoder().decode([String].self, from: existingData)
+            merged.append(contentsOf: existing.compactMap { Address.web($0)?.absoluteString })
         }
-        guard let data = try? JSONEncoder().encode(strings) else { return }
-        try? data.write(to: file, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        merged.append(contentsOf: sanitized)
+        let data = try JSONEncoder().encode(merged)
+        guard data.count <= maxPendingLinksBytes else {
+            throw UpdateError.installFailed("保留中の URL の保存サイズが上限を超えました。")
+        }
+        try data.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     static func consumePendingLinks(in storeDirectory: URL) -> [URL] {
         let file = pendingLinksURL(in: storeDirectory)
         guard CodeSignatureInspector.isRealRegularFile(file) else { return [] }
         defer { try? FileManager.default.removeItem(at: file) }
-        guard let data = try? Data(contentsOf: file), data.count <= 262_144,
+        guard let data = try? Data(contentsOf: file), data.count <= maxPendingLinksBytes,
             let strings = try? JSONDecoder().decode([String].self, from: data)
         else { return [] }
         return strings.compactMap { Address.web($0) }
@@ -696,7 +711,7 @@ enum UpdateInstaller {
     static func recordFailure(_ message: String, to errorFile: URL) {
         let parent = errorFile.deletingLastPathComponent()
         guard CodeSignatureInspector.isRealDirectory(parent) else { return }
-        if FileManager.default.fileExists(atPath: errorFile.path) {
+        if (try? FileManager.default.attributesOfItem(atPath: errorFile.path)) != nil {
             guard CodeSignatureInspector.isRealRegularFile(errorFile) else { return }
         }
         let data = Data(String(message.prefix(500)).utf8)

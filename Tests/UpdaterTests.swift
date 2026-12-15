@@ -543,13 +543,32 @@ func checkUpdater(_ check: @escaping (Bool, String) -> Void) async throws {
     check(UpdateInstaller.consumeLastFailure(in: storeDir) == "署名を確認できませんでした。", "前回の適用失敗を読み取り")
     check(UpdateInstaller.consumeLastFailure(in: storeDir) == nil, "読み取り後は失敗記録を削除")
 
-    // 再起動をまたぐ外部 URL の引き継ぎ
+    // 再起動をまたぐ外部 URL の引き継ぎ（マージ・サイズ上限・不正ファイル拒否）
     let linkA = URL(string: "https://example.org/a")!
     let linkB = URL(string: "https://example.org/b?x=1")!
+    let linkC = URL(string: "https://example.org/c")!
     let badLink = URL(string: "file:///etc/passwd")!
-    UpdateInstaller.savePendingLinks([linkA, badLink, linkB], in: storeDir)
-    check(UpdateInstaller.consumePendingLinks(in: storeDir) == [linkA, linkB], "安全な外部 URL のみ保存・復元")
+    try UpdateInstaller.savePendingLinks([linkA, badLink, linkB], in: storeDir)
+    try UpdateInstaller.savePendingLinks([linkC], in: storeDir)
+    check(UpdateInstaller.consumePendingLinks(in: storeDir) == [linkA, linkB, linkC], "安全な外部 URL をマージ保存・復元")
     check(UpdateInstaller.consumePendingLinks(in: storeDir).isEmpty, "復元後は引き継ぎファイルを削除")
+
+    let oversizedLinks = Array(repeating: linkA, count: 15_000)
+    do {
+        try UpdateInstaller.savePendingLinks(oversizedLinks, in: storeDir)
+        check(false, "サイズ上限超過の URL キューは保存に失敗する")
+    } catch {
+        check(true, "保存側で復元上限を超える URL キューを拒否")
+    }
+    let symlinkPending = UpdateInstaller.pendingLinksURL(in: storeDir)
+    try fm.createSymbolicLink(at: symlinkPending, withDestinationURL: errorFile)
+    do {
+        try UpdateInstaller.savePendingLinks([linkA], in: storeDir)
+        check(false, "シンボリックリンクへの URL 保存は失敗する")
+    } catch {
+        check(true, "通常ファイル以外の保存先を拒否")
+    }
+    try fm.removeItem(at: symlinkPending)
 
     let installDir = work.appendingPathComponent("Apps", isDirectory: true)
     try fm.createDirectory(at: installDir, withIntermediateDirectories: true)
