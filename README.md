@@ -6,6 +6,8 @@
 
 [ダウンロード](https://github.com/TamaT-LLC/Nagi/releases/latest) · [使い方](docs/guide.md) · [ビルドとテスト](docs/build.md) · [MIT ライセンス](LICENSE)
 
+![Nagi のスペース・縦型タブ・GitHub PR サイドバー画面](docs/screenshot-overview.png)
+
 ## インストール
 
 対応環境は **macOS 14 以降の Apple Silicon 搭載 Mac** です。Intel Mac 向けのビルドはありません。
