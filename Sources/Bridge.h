@@ -12,6 +12,7 @@ FOUNDATION_EXPORT BOOL EditTool(NSString *command);
 FOUNDATION_EXPORT BOOL RunToolCommand(NSString *command);
 FOUNDATION_EXPORT BOOL IsProfileOpen(NSString *profile);
 FOUNDATION_EXPORT BOOL HasProfileContext(NSString *profile);
+FOUNDATION_EXPORT BOOL IsAccessibilityActive(void);
 
 @class WebSurface;
 typedef WebSurface *_Nullable (^PopupHandler)(NSString *address, BOOL inBackground, BOOL separateWindow);

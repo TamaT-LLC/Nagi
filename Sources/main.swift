@@ -81,10 +81,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
         window.center()
         window.setFrameAutosaveName("NagiWindow")
         window.delegate = self
-        window.acceptsMouseMovedEvents = true
         let content = NSHostingView(rootView: BrowserWindow(browser: model))
         content.sizingOptions = []
-        let overlay = OverlayHostingView(rootView: FloatingSidebarView(browser: model))
+        let overlay = OverlayHostingView(rootView: FloatingSidebarView(browser: model, peek: model.sidebarPeek))
         overlay.sizingOptions = []
         overlay.wantsLayer = true
         overlay.layer?.backgroundColor = .clear
@@ -267,9 +266,20 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMen
 
     func windowWillExitFullScreen(_ notification: Notification) { browser?.exitVideoFromWindow() }
 
+    func windowDidDeminiaturize(_ notification: Notification) {
+        browser?.clock.update()
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        if window?.occlusionState.contains(.visible) == true {
+            browser?.clock.update()
+        }
+    }
+
     @objc private func wake() { browser?.tick() }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        browser?.clock.update()
         browser?.defaultBrowser.refresh()
         browser?.updater.refreshEligibility()
     }

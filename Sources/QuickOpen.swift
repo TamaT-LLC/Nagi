@@ -2,7 +2,7 @@ import SwiftUI
 
 struct QuickOpen: View {
     @ObservedObject var browser: Browser
-    @Binding var input: String
+    @State private var input = ""
     @State private var selection: Int?
     @FocusState private var focused: Bool
 

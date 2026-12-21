@@ -12,11 +12,10 @@ struct SiteIconView: View {
     let item: Tab
     let size: CGFloat
     let theme: Palette
-    @State private var icon: NSImage?
 
     var body: some View {
         Group {
-            if let icon {
+            if let icon = FaviconImageCache.shared.image(for: item.displayIcon) {
                 Image(nsImage: icon).resizable().scaledToFit()
             } else {
                 let name =
@@ -29,9 +28,6 @@ struct SiteIconView: View {
                     .background(theme.accent, in: RoundedRectangle(cornerRadius: size * 0.27))
             }
         }.frame(width: size, height: size).accessibilityHidden(true)
-            .onChange(of: item.displayIcon, initial: true) {
-                icon = item.displayIcon.flatMap(NSImage.init(data:))
-            }
     }
 }
 

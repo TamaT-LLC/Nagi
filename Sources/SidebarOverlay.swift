@@ -2,13 +2,12 @@ import Combine
 import SwiftUI
 
 struct FloatingSidebarView: View {
-    @ObservedObject var browser: Browser
-
-    private var visible: Bool { browser.isSidebarPeeking && !browser.sidebar && !browser.fullScreen }
+    let browser: Browser
+    @ObservedObject var peek: SidebarPeekState
 
     var body: some View {
         ZStack(alignment: .leading) {
-            if visible {
+            if peek.isVisible {
                 let shape = UnevenRoundedRectangle(
                     topLeadingRadius: 0, bottomLeadingRadius: 0,
                     bottomTrailingRadius: 12, topTrailingRadius: 12,
@@ -26,10 +25,10 @@ struct FloatingSidebarView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .ignoresSafeArea()
-        .disabled(browser.busy)
+        .disabled(peek.isBusy)
         .animation(
-            (browser.sidebar || browser.fullScreen) ? nil : .easeOut(duration: 0.2),
-            value: visible
+            (peek.isDocked || peek.isFullScreen) ? nil : .easeOut(duration: 0.2),
+            value: peek.isVisible
         )
     }
 }
@@ -211,16 +210,7 @@ final class SidebarHoverController {
             }
         }
 
-        eventMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [
-                .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-                .leftMouseDown, .rightMouseDown, .otherMouseDown,
-                .leftMouseUp, .rightMouseUp, .otherMouseUp,
-            ]
-        ) { [weak self] event in
-            self?.handleEvent(event)
-            return event
-        }
+        updateEventMonitoring()
     }
 
     func refreshState() {
@@ -235,6 +225,7 @@ final class SidebarHoverController {
             NSEvent.removeMonitor(eventMonitor)
             self.eventMonitor = nil
         }
+        window?.acceptsMouseMovedEvents = false
         let center = NotificationCenter.default
         for observer in observers { center.removeObserver(observer) }
         observers.removeAll()
@@ -242,6 +233,27 @@ final class SidebarHoverController {
         hostView?.onMouseExited = nil
         browser.onSidebarDockedChanged = nil
         browser.onSidebarDismissRequest = nil
+    }
+
+    private func updateEventMonitoring() {
+        let shouldMonitor = !reveal.docked
+        window?.acceptsMouseMovedEvents = shouldMonitor
+        if shouldMonitor {
+            guard eventMonitor == nil else { return }
+            eventMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [
+                    .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                    .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                    .leftMouseUp, .rightMouseUp, .otherMouseUp,
+                ]
+            ) { [weak self] event in
+                self?.handleEvent(event)
+                return event
+            }
+        } else if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            self.eventMonitor = nil
+        }
     }
 
     private func computeBlocked() -> Bool {
@@ -267,6 +279,7 @@ final class SidebarHoverController {
 
     private func handleDockedChanged(_ docked: Bool) {
         reveal.setDocked(docked, pointer: currentPointer(), in: currentBounds())
+        updateEventMonitoring()
         sync()
     }
 
@@ -276,6 +289,7 @@ final class SidebarHoverController {
     }
 
     private func handleMouseExited() {
+        guard !reveal.docked else { return }
         let bounds = currentBounds()
         let buttonsPressed = NSEvent.pressedMouseButtons != 0
         reveal.clearEdgeSuppression()

@@ -24,7 +24,7 @@ extension Palette {
 }
 
 /// 山と湖をウインドウの縦横比に合わせて描く。
-struct Landscape: View {
+struct Landscape: View, Equatable {
     var palette: Palette
 
     var body: some View {
@@ -120,6 +120,7 @@ struct Landscape: View {
                     line, with: .color(ink.opacity(0.63)), style: StrokeStyle(lineWidth: 1.5 * s, lineCap: .round))
             }
         }
+        .drawingGroup()
         .accessibilityHidden(true)
     }
 }

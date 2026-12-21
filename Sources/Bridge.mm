@@ -6,23 +6,59 @@
 #include "include/wrapper/cef_library_loader.h"
 #include <map>
 #include <memory>
+#include <set>
+#include <string_view>
 
 namespace {
 std::unique_ptr<CefScopedLibraryLoader> loader;
 std::map<std::string, CefRefPtr<CefRequestContext>> contexts;
+std::map<int, CefRefPtr<CefBrowser>> liveBrowsers;
 void (^onQuit)(void);
 int livePages = 0;
 bool quitting = false;
+BOOL accessibilityActive = NO;
+BOOL enhancedAccessibility = NO;
+BOOL accessibilityDemanded = NO;
 
 void checkForExit();
+void updateAccessibilityState();
+void demandAccessibility();
 NSString* string(const CefString& value);
 #include "Tools.inc"
 
 void checkForExit() {
   if (quitting && livePages == 0 && tools.empty() && !pendingTools) {
+    liveBrowsers.clear();
     contexts.clear();
     CefQuitMessageLoop();
   }
+}
+
+void updateAccessibilityState() {
+  BOOL enabled = enhancedAccessibility ||
+                 accessibilityDemanded ||
+                 NSWorkspace.sharedWorkspace.isVoiceOverEnabled ||
+                 NSWorkspace.sharedWorkspace.isSwitchControlEnabled;
+  if (accessibilityActive == enabled) return;
+  accessibilityActive = enabled;
+  cef_state_t state = enabled ? STATE_ENABLED : STATE_DEFAULT;
+  for (auto& [_, browser] : liveBrowsers) {
+    if (browser->IsValid()) browser->GetHost()->SetAccessibilityState(state);
+  }
+}
+
+void demandAccessibility() {
+  if (accessibilityDemanded) return;
+  accessibilityDemanded = YES;
+  updateAccessibilityState();
+}
+
+NSString* originOf(NSString* address) {
+  NSURLComponents* parts = [NSURLComponents componentsWithString:address];
+  if (!parts.scheme.length || !parts.host.length) return nil;
+  NSString* scheme = parts.scheme.lowercaseString;
+  NSNumber* port = parts.port ?: ([scheme isEqualToString:@"https"] ? @443 : @80);
+  return [NSString stringWithFormat:@"%@://%@:%@", scheme, parts.host.lowercaseString, port];
 }
 
 class App final : public CefApp, public CefBrowserProcessHandler {
@@ -66,8 +102,48 @@ bool isWeb(const CefString& url) {
 
 @interface NagiApplication : NSApplication <CefAppProtocol>
 @property(nonatomic, getter=isHandlingSendEvent) BOOL handlingSendEvent;
+- (void)startAccessibilityObservation;
 @end
-@implementation NagiApplication
+@implementation NagiApplication {
+  BOOL _observingAccessibility;
+}
+- (void)startAccessibilityObservation {
+  if (_observingAccessibility) return;
+  _observingAccessibility = YES;
+  NSWorkspace* workspace = NSWorkspace.sharedWorkspace;
+  [workspace addObserver:self forKeyPath:@"voiceOverEnabled" options:0 context:nullptr];
+  [workspace addObserver:self forKeyPath:@"switchControlEnabled" options:0 context:nullptr];
+  updateAccessibilityState();
+}
+- (void)observeValueForKeyPath:(NSString*)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id>*)change
+                       context:(void*)context {
+  if ([keyPath isEqualToString:@"voiceOverEnabled"] || [keyPath isEqualToString:@"switchControlEnabled"]) {
+    dispatch_async(dispatch_get_main_queue(), ^{ updateAccessibilityState(); });
+    return;
+  }
+  [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+- (BOOL)accessibilityIsAttributeSettable:(NSAccessibilityAttributeName)attribute {
+  if ([attribute isEqualToString:@"AXEnhancedUserInterface"] ||
+      [attribute isEqualToString:@"AXManualAccessibility"]) {
+    return YES;
+  }
+  return [super accessibilityIsAttributeSettable:attribute];
+}
+- (void)accessibilitySetValue:(id)value forAttribute:(NSAccessibilityAttributeName)attribute {
+  if ([attribute isEqualToString:@"AXEnhancedUserInterface"] ||
+      [attribute isEqualToString:@"AXManualAccessibility"]) {
+    enhancedAccessibility = [value isKindOfClass:NSNumber.class] && [value boolValue];
+    if (!enhancedAccessibility) accessibilityDemanded = NO;
+    updateAccessibilityState();
+  }
+  [super accessibilitySetValue:value forAttribute:attribute];
+}
+#pragma clang diagnostic pop
 - (void)sendEvent:(NSEvent*)event {
   CefScopedSendingEvent scope;
   [super sendEvent:event];
@@ -82,6 +158,7 @@ BOOL StartChromium(NSString* profileRoot, void (^ready)(void), void (^quit)(void
   if (!loader->LoadInMain()) return NO;
   [NagiApplication sharedApplication];
   if (![NSApp isKindOfClass:NagiApplication.class]) return NO;
+  [(NagiApplication*)NSApp startAccessibilityObservation];
   onQuit = quit;
   CefSettings settings;
   bool development = [NSBundle.mainBundle.bundleIdentifier hasSuffix:@".development"];
@@ -120,6 +197,10 @@ BOOL OpenBrowserTool(NSString* profile, NSString* address) {
 
 BOOL HasProfileContext(NSString* profile) {
   return contexts.contains(profile.UTF8String);
+}
+
+BOOL IsAccessibilityActive(void) {
+  return accessibilityActive;
 }
 
 BOOL IsProfileOpen(NSString* profile) {
@@ -181,11 +262,14 @@ void StopChromium() {
 - (void)closed;
 @property(nonatomic, readonly) PageEvent pageEvent;
 @property(nonatomic) BOOL automaticClose;
+@property(nonatomic) BOOL userInput;
 @property(nonatomic, readwrite, copy) NSData* faviconPNG;
 @property(nonatomic, copy) NSArray<NSString*>* iconURLs;
 @property(nonatomic, readwrite, copy) NSString* iconPage;
 @property(nonatomic) NSUInteger iconGeneration;
 - (void)fetchIconAt:(NSUInteger)index;
+- (void)markUserInput;
+- (void)clearUserInput;
 - (void)preparePopup;
 - (void)abortPopup;
 - (void)trackDownload:(NSUInteger)identifier callback:(CefRefPtr<CefDownloadItemCallback>)callback;
@@ -231,7 +315,8 @@ class Client final : public CefClient, public CefLifeSpanHandler,
                      public CefRequestHandler, public CefFocusHandler,
                      public CefFindHandler, public CefContextMenuHandler,
                      public CefDownloadHandler, public CefPermissionHandler,
-                     public CefDevToolsMessageObserver, public CefJSDialogHandler {
+                     public CefDevToolsMessageObserver, public CefJSDialogHandler,
+                     public CefInputHandler, public CefDragHandler {
  public:
   Client(WebSurface* surface, PageEvent event, bool popup = false)
       : surface_(surface), event_(event), pendingPopup_(popup) {}
@@ -250,6 +335,23 @@ class Client final : public CefClient, public CefLifeSpanHandler,
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
 
   CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
+  CefRefPtr<CefInputHandler> GetInputHandler() override { return this; }
+  CefRefPtr<CefDragHandler> GetDragHandler() override { return this; }
+
+  bool OnPreKeyboardEvent(CefRefPtr<CefBrowser>, const CefKeyboardInputEvent& event,
+                          const CefInputEventContext& context, bool*) override {
+    if (context.focus_on_editable_field && isEditingKey(event)) {
+      [surface_ markUserInput];
+    }
+    return false;
+  }
+  bool OnDragEnter(CefRefPtr<CefBrowser>, CefRefPtr<CefDragData> dragData,
+                   CefDragHandler::DragOperationsMask) override {
+    if (dragData && (dragData->IsFile() || dragData->IsFragment())) {
+      [surface_ markUserInput];
+    }
+    return false;
+  }
 
   bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser, const CefString&, bool,
                             CefRefPtr<CefJSDialogCallback> callback) override {
@@ -267,8 +369,9 @@ class Client final : public CefClient, public CefLifeSpanHandler,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     pendingPopup_ = false;
+    liveBrowsers[browser->GetIdentifier()] = browser;
     auto host = browser->GetHost();
-    host->SetAccessibilityState(STATE_ENABLED);
+    if (accessibilityActive) host->SetAccessibilityState(STATE_ENABLED);
     observer_ = host->AddDevToolsMessageObserver(this);
     host->ExecuteDevToolsMethod(0, "Media.enable", nullptr);
     [surface_ created:browser];
@@ -279,7 +382,9 @@ class Client final : public CefClient, public CefLifeSpanHandler,
     dispatch_async(dispatch_get_main_queue(), ^{ [view removeFromSuperview]; });
     return true;
   }
-  void OnBeforeClose(CefRefPtr<CefBrowser>) override {
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    liveBrowsers.erase(browser->GetIdentifier());
+    pendingTransfers_.clear();
     observer_ = nullptr;
     [surface_ closed];
     surface_ = nil;
@@ -306,7 +411,14 @@ class Client final : public CefClient, public CefLifeSpanHandler,
       if (![candidates containsObject:address]) [candidates addObject:address];
       if (candidates.count == 8) break;
     }
-    if (!candidates.count || [candidates isEqualToArray:surface_.iconURLs]) return;
+    if (!candidates.count) return;
+    if ([candidates isEqualToArray:surface_.iconURLs]) {
+      if (surface_.faviconPNG && ![page isEqualToString:surface_.iconPage]) {
+        surface_.iconPage = page;
+        surface_.pageEvent(@"icon", page);
+      }
+      return;
+    }
     surface_.iconGeneration++;
     surface_.faviconPNG = nil;
     surface_.iconPage = page;
@@ -328,12 +440,20 @@ class Client final : public CefClient, public CefLifeSpanHandler,
   }
   void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
     if (frame->IsMain()) {
-      surface_.iconGeneration++;
-      surface_.iconURLs = nil;
-      surface_.iconPage = nil;
-      surface_.faviconPNG = nil;
+      NSString* nextOrigin = originOf(string(frame->GetURL()));
+      NSString* prevOrigin = surface_.iconPage ? originOf(surface_.iconPage) : nil;
+      if (!nextOrigin || !prevOrigin || ![nextOrigin isEqualToString:prevOrigin]) {
+        surface_.iconGeneration++;
+        surface_.iconURLs = nil;
+        surface_.iconPage = nil;
+        surface_.faviconPNG = nil;
+      }
       [players_ removeAllObjects];
-      event_(@"media", @"0");
+      if (mediaPlaying_) {
+        mediaPlaying_ = false;
+        event_(@"media", @"0");
+      }
+      [surface_ clearUserInput];
       event_(@"error", @"");
     }
   }
@@ -380,6 +500,9 @@ class Client final : public CefClient, public CefLifeSpanHandler,
   }
   bool OnContextMenuCommand(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                             CefRefPtr<CefContextMenuParams> params, int command, EventFlags) override {
+    if (params && params->IsEditable() && isEditingMenuCommand(command)) {
+      [surface_ markUserInput];
+    }
     if (command == MENU_ID_USER_FIRST) return openLink(params->GetLinkUrl(), CEF_WOD_NEW_BACKGROUND_TAB, true);
     if (command != MENU_ID_USER_FIRST+1) return false;
     [NSPasteboard.generalPasteboard clearContents];
@@ -392,7 +515,15 @@ class Client final : public CefClient, public CefLifeSpanHandler,
   // Chromium のメディアイベントだけを購読し、ページのスクリプトとは通信しない。
   void OnDevToolsEvent(CefRefPtr<CefBrowser>, const CefString& method,
                        const void* data, size_t length) override {
-    if (method != "Media.playerEventsAdded") return;
+    if (method != "Media.playerEventsAdded" || !data || !length) return;
+    std::string_view raw(static_cast<const char*>(data), length);
+    if (raw.find("kPlay") == std::string_view::npos &&
+        raw.find("kPause") == std::string_view::npos &&
+        raw.find("kEnded") == std::string_view::npos &&
+        raw.find("kWebMediaPlayerDestroyed") == std::string_view::npos &&
+        raw.find("kSuspended") == std::string_view::npos) {
+      return;
+    }
     NSData* json = [NSData dataWithBytesNoCopy:const_cast<void*>(data) length:length freeWhenDone:NO];
     NSDictionary* params = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
     NSString* key = params[@"playerId"];
@@ -404,12 +535,47 @@ class Client final : public CefClient, public CefLifeSpanHandler,
       if (![parsed isKindOfClass:NSDictionary.class]) continue;
       NSString* type = parsed[@"event"];
       if ([type isEqual:@"kPlay"]) [players_ addObject:key];
-      if (type && [@[@"kPause", @"kEnded", @"kWebMediaPlayerDestroyed", @"kSuspended"] containsObject:type])
+      else if (type && [@[@"kPause", @"kEnded", @"kWebMediaPlayerDestroyed", @"kSuspended"] containsObject:type])
         [players_ removeObject:key];
     }
-    event_(@"media", players_.count ? @"1" : @"0");
+    bool playing = players_.count > 0;
+    if (playing != mediaPlaying_) {
+      mediaPlaying_ = playing;
+      event_(@"media", playing ? @"1" : @"0");
+    }
   }
  private:
+  struct PendingTransfer {
+    int64_t received;
+    int64_t total;
+  };
+  static bool isEditingMenuCommand(int command) {
+    if (command >= MENU_ID_SPELLCHECK_SUGGESTION_0 && command <= MENU_ID_SPELLCHECK_SUGGESTION_LAST) {
+      return true;
+    }
+    switch (command) {
+      case MENU_ID_UNDO:
+      case MENU_ID_REDO:
+      case MENU_ID_CUT:
+      case MENU_ID_PASTE:
+      case MENU_ID_PASTE_MATCH_STYLE:
+      case MENU_ID_DELETE:
+        return true;
+      default:
+        return false;
+    }
+  }
+  static bool isEditingKey(const CefKeyboardInputEvent& event) {
+    if (event.type != CEF_KEY_EVENT_RAWKEYDOWN && event.type != CEF_KEY_EVENT_CHAR) return false;
+    if (event.modifiers & (CEF_EVENTFLAG_COMMAND_DOWN | CEF_EVENTFLAG_CONTROL_DOWN)) return false;
+    if (event.type == CEF_KEY_EVENT_CHAR) {
+      return event.text[0] != 0 && event.text[0] != 0x1B && event.text[0] != 0x09;
+    }
+    int code = event.windows_key_code;
+    return code == 0x08 || code == 0x0D || code == 0x20 || code == 0x2E || code == 0xE5 ||
+           (code >= 0x30 && code <= 0x5A) || (code >= 0x60 && code <= 0x6F) ||
+           (code >= 0xBA && code <= 0xDF);
+  }
   static bool wantsWindow(WindowOpenDisposition action) {
     return action == CEF_WOD_NEW_WINDOW || action == CEF_WOD_NEW_POPUP;
   }
@@ -425,9 +591,13 @@ class Client final : public CefClient, public CefLifeSpanHandler,
   PageEvent event_;
   bool pendingPopup_;
   NSMutableDictionary<NSNumber*, NSString*>* transfers_ = [NSMutableDictionary dictionary];
+  std::map<uint32_t, CFAbsoluteTime> lastTransferReport_;
+  std::map<uint32_t, PendingTransfer> pendingTransfers_;
+  std::set<uint32_t> scheduledTransfers_;
   uint64_t promptID_ = 0;
   __weak NSWindow* prompt_ = nil;
   NSMutableSet<NSString*>* players_ = [NSMutableSet set];
+  bool mediaPlaying_ = false;
   CefRefPtr<CefRegistration> observer_;
   IMPLEMENT_REFCOUNTING(Client);
 };
@@ -455,7 +625,26 @@ class Client final : public CefClient, public CefLifeSpanHandler,
 
 - (void)viewDidMoveToWindow {
   [super viewDidMoveToWindow];
-  if (self.window) [self scheduleStart];
+  if (self.window) {
+    [self scheduleStart];
+  } else if (_browser && _browser->IsValid()) {
+    _browser->GetHost()->SetFocus(false);
+  }
+}
+
+- (NSArray*)accessibilityChildren {
+  demandAccessibility();
+  return [super accessibilityChildren];
+}
+
+- (id)accessibilityHitTest:(NSPoint)point {
+  demandAccessibility();
+  return [super accessibilityHitTest:point];
+}
+
+- (id)accessibilityFocusedUIElement {
+  demandAccessibility();
+  return [super accessibilityFocusedUIElement];
 }
 
 - (void)layout {
@@ -471,7 +660,7 @@ class Client final : public CefClient, public CefLifeSpanHandler,
   if (_closing || !self.window) return;
   dispatch_async(dispatch_get_main_queue(), ^{
     if (!self.window || self->_closing || quitting) return;
-    if (self->_browser && self->_browser->IsValid()) {
+    if (accessibilityActive && self->_browser && self->_browser->IsValid()) {
       self->_browser->GetHost()->SetAccessibilityState(STATE_ENABLED);
       NSAccessibilityPostNotification(self, NSAccessibilityLayoutChangedNotification);
     }
@@ -570,7 +759,23 @@ class Client final : public CefClient, public CefLifeSpanHandler,
   auto it = _downloads.find(identifier);
   if (it != _downloads.end()) it->second->Cancel();
 }
-- (BOOL)edit:(NSString*)command { return editFrame(_browser, command); }
+- (void)markUserInput {
+  if (_closing || self.userInput) return;
+  self.userInput = YES;
+  _event(@"input", @"1");
+}
+- (void)clearUserInput {
+  if (!self.userInput) return;
+  self.userInput = NO;
+  if (!_closing) _event(@"input", @"0");
+}
+- (BOOL)edit:(NSString*)command {
+  BOOL handled = editFrame(_browser, command);
+  if (handled && [@[@"paste:", @"pasteAsPlainText:", @"cut:", @"undo:", @"redo:"] containsObject:command]) {
+    [self markUserInput];
+  }
+  return handled;
+}
 - (void)exitFullscreen { if (_browser && _browser->GetHost()->IsFullscreen()) _browser->GetHost()->ExitFullscreen(true); }
 - (void)muteAudio:(BOOL)mute { if (_browser) _browser->GetHost()->SetAudioMuted(mute); }
 - (void)printPage { if (_browser) _browser->GetHost()->Print(); }

@@ -25,6 +25,7 @@ bool OnBeforeDownload(CefRefPtr<CefBrowser> browser, CefRefPtr<CefDownloadItem> 
     NSURL* target = panel.URL;
     if (result != NSModalResponseOK || !target.isFileURL || !client->surface_ || quitting || !browser->IsValid()) return;
     client->transfers_[@(identifier)] = target.path;
+    client->lastTransferReport_[identifier] = CFAbsoluteTimeGetCurrent();
     client->sendProgress(identifier, 0, 0, @"running");
     callback->Continue(target.path.UTF8String, false);
   }];
@@ -40,8 +41,43 @@ void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
   if (item->IsComplete() && !item->GetFullPath().empty())
     transfers_[@(identifier)] = string(item->GetFullPath());
   [surface_ trackDownload:identifier callback:item->IsInProgress() ? callback : nullptr];
-  sendProgress(identifier, item->GetReceivedBytes(), item->GetTotalBytes(), status);
-  if (![status isEqual:@"running"]) [transfers_ removeObjectForKey:@(identifier)];
+  bool running = [status isEqual:@"running"];
+  int64_t received = item->GetReceivedBytes();
+  int64_t total = item->GetTotalBytes();
+  if (running) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    auto it = lastTransferReport_.find(identifier);
+    bool completedBytes = total > 0 && received >= total;
+    if (!completedBytes && it != lastTransferReport_.end() && (now - it->second) < 0.1) {
+      pendingTransfers_[identifier] = {received, total};
+      if (scheduledTransfers_.insert(identifier).second) {
+        double delay = std::max(0.01, 0.1 - (now - it->second));
+        CefRefPtr<Client> client = this;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+          client->scheduledTransfers_.erase(identifier);
+          auto pending = client->pendingTransfers_.find(identifier);
+          if (pending == client->pendingTransfers_.end()) return;
+          if (!client->surface_ || quitting || !client->transfers_[@(identifier)]) {
+            client->pendingTransfers_.erase(pending);
+            return;
+          }
+          PendingTransfer snapshot = pending->second;
+          client->pendingTransfers_.erase(pending);
+          client->lastTransferReport_[identifier] = CFAbsoluteTimeGetCurrent();
+          client->sendProgress(identifier, snapshot.received, snapshot.total, @"running");
+        });
+      }
+      return;
+    }
+    pendingTransfers_.erase(identifier);
+    lastTransferReport_[identifier] = now;
+  } else {
+    pendingTransfers_.erase(identifier);
+    lastTransferReport_.erase(identifier);
+  }
+  sendProgress(identifier, received, total, status);
+  if (!running) [transfers_ removeObjectForKey:@(identifier)];
 }
 
 void sendProgress(uint32_t identifier, int64_t received, int64_t total, NSString* state) {

@@ -19,7 +19,9 @@ private struct WebDeck: NSViewRepresentable {
             surface.frame = view.bounds
             view.addSubview(surface)
             view.needsLayout = true
-            NSAccessibility.post(element: view, notification: .layoutChanged)
+            if IsAccessibilityActive() {
+                NSAccessibility.post(element: view, notification: .layoutChanged)
+            }
         }
     }
     static func dismantleNSView(_ nsView: Container, coordinator: ()) {
@@ -39,6 +41,7 @@ struct DragRegion: NSViewRepresentable {
     var tab: Tab? { get }
     var page: WebSurface? { get }
     var state: NavigationState { get }
+    var hoverLink: HoverLinkStore { get }
     var locationRequest: Int { get }
     var showFind: Bool { get set }
     var findText: String { get set }
@@ -131,6 +134,19 @@ struct PageControls<Model: PageNavigation, Accessories: View>: View {
     }
 }
 
+private struct SpaceDownloadIndicator: View {
+    @ObservedObject var store: DownloadStore
+    let spaceID: UUID
+    let action: () -> Void
+
+    var body: some View {
+        if store.hasActiveDownload(in: spaceID) {
+            IconButton("arrow.down.circle.fill", "ダウンロード中  ⇧⌘J", action: action)
+                .foregroundStyle(.tint)
+        }
+    }
+}
+
 private struct NavigationBar: View {
     @ObservedObject var browser: Browser
     @ObservedObject var defaultBrowser: DefaultBrowser
@@ -167,9 +183,8 @@ private struct NavigationBar: View {
                     }.foregroundStyle(item.pinned ? Color.accentColor : Color.primary)
                 }
             }
-            if browser.currentDownloads.contains(where: \.active) {
-                IconButton("arrow.down.circle.fill", "ダウンロード中  ⇧⌘J") { browser.panel = .downloads }
-                    .foregroundStyle(.tint)
+            SpaceDownloadIndicator(store: browser.downloadStore, spaceID: browser.space.id) {
+                browser.panel = .downloads
             }
             IconButton("puzzlepiece.extension", "1Password と拡張機能") { browser.panel = .extensions }
             IconButton("doc.on.doc", "URL をコピー  ⇧⌘C") { browser.copyAddress(address) }.disabled(address.isEmpty)
@@ -322,9 +337,23 @@ struct BrowserWindow: View {
             case .rename(let id): RenamePanel(browser: browser, id: id)
             case .about: AboutPanel(browser: browser)
             case .extensions: ExtensionsPanel(browser: browser)
-            case .downloads: DownloadsPanel(browser: browser)
+            case .downloads: DownloadsPanel(browser: browser, downloadStore: browser.downloadStore)
             case .spaces: SpacesPanel(browser: browser)
             }
+        }
+    }
+}
+
+private struct LinkStatusOverlay: View {
+    @ObservedObject var store: HoverLinkStore
+    let hidden: Bool
+
+    var body: some View {
+        if !store.link.isEmpty && !hidden {
+            Text(store.link).lineLimit(1).truncationMode(.middle)
+                .font(.caption).padding(.horizontal, 9).padding(.vertical, 5)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
+                .padding(4).allowsHitTesting(false)
         }
     }
 }
@@ -338,12 +367,7 @@ struct PageContent<Model: PageNavigation>: View {
             if browser.state.error.isEmpty {
                 WebDeck(surface: page).frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .bottomLeading) {
-                        if !browser.state.link.isEmpty && !fullScreen {
-                            Text(browser.state.link).lineLimit(1).truncationMode(.middle)
-                                .font(.caption).padding(.horizontal, 9).padding(.vertical, 5)
-                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7))
-                                .padding(4).allowsHitTesting(false)
-                        }
+                        LinkStatusOverlay(store: browser.hoverLink, hidden: fullScreen)
                     }
                     .overlay(alignment: .top) {
                         if fullScreen {

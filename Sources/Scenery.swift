@@ -2,12 +2,11 @@ import SwiftUI
 
 struct StartPage: View {
     @ObservedObject var browser: Browser
-    @State private var input = ""
     var theme: Palette { browser.space.palette }
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Landscape(palette: theme)
+                Landscape(palette: theme).equatable()
                 VStack(spacing: 0) {
                     TimelineView(.everyMinute) { clock in
                         VStack(spacing: 3) {
@@ -24,7 +23,7 @@ struct StartPage: View {
                         }
                     }
                     .padding(.bottom, 26)
-                    QuickOpen(browser: browser, input: $input)
+                    QuickOpen(browser: browser)
                         .frame(maxWidth: min(510, geo.size.width - 92))
                 }
                 .foregroundStyle(theme.ink)

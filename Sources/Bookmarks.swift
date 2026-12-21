@@ -3,17 +3,15 @@ import SwiftUI
 struct BookmarkIcon: View {
     let data: Data?
     var fallback = "bookmark"
-    @State private var image: NSImage?
 
     var body: some View {
         Group {
-            if let image {
+            if let image = FaviconImageCache.shared.image(for: data) {
                 Image(nsImage: image).resizable().scaledToFit()
             } else {
                 Image(systemName: fallback)
             }
         }.frame(width: 16, height: 16).accessibilityHidden(true)
-            .onChange(of: data, initial: true) { image = data.flatMap(NSImage.init(data:)) }
     }
 }
 
