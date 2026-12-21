@@ -1,14 +1,14 @@
 import SwiftUI
 
-struct NavigationState {
+struct NavigationState: Equatable {
     var loading = false
     var back = false
     var forward = false
     var media = false
+    var hasInput = false
     var error = ""
     var matches = ""
     var muted = false
-    var link = ""
 
     mutating func updateLoading(_ value: String) {
         let flags = value.map { $0 == "1" }
@@ -29,30 +29,19 @@ enum Panel: Identifiable {
     var id: String { String(describing: self) }
 }
 
-struct Download: Identifiable {
-    enum Phase: String, Decodable { case running, done, canceled, failed }
-    struct Progress: Decodable {
-        let number: UInt
-        let path: String
-        let received: Int64
-        let total: Int64
-        let state: Phase
-    }
-    var id = UUID()
-    let spaceID: UUID
-    let tabID: UUID
-    var progress: Progress
-    var name: String { URL(fileURLWithPath: progress.path).lastPathComponent }
-    var active: Bool { progress.state == .running }
-}
-
 @MainActor final class Browser: ObservableObject {
     let store: SessionStore
+    private let persistence: SessionPersistence
     let defaultBrowser = DefaultBrowser()
     let updater: AppUpdater
+    let hoverLink = HoverLinkStore()
+    let clock = ClockStore()
+    let downloadStore = DownloadStore()
+    let sidebarPeek: SidebarPeekState
     let isDevelopmentBuild = Bundle.main.bundleIdentifier?.hasSuffix(".development") == true
     @Published private(set) var session: Session {
         didSet {
+            hoverLink.setActiveTab(session.active?.id)
             if session.current.id != oldValue.current.id {
                 hiddenSidebarSections.removeAll()
                 expandedPullGroups.removeAll()
@@ -73,15 +62,16 @@ struct Download: Identifiable {
             }
         }
     }
-    @Published var sidebar = UserDefaults.standard.object(forKey: "showSidebar") as? Bool ?? true {
+    @Published var sidebar: Bool {
         didSet {
             guard sidebar != oldValue else { return }
             UserDefaults.standard.set(sidebar, forKey: "showSidebar")
-            if sidebar { isSidebarPeeking = false }
+            sidebarPeek.isDocked = sidebar
+            if sidebar { sidebarPeek.isPeeking = false }
             onSidebarDockedChanged?(sidebar)
         }
     }
-    @Published private(set) var isSidebarPeeking = false
+    var isSidebarPeeking: Bool { sidebarPeek.isPeeking }
     @Published private(set) var animateSidebarTransition = true
     @Published var hiddenSidebarSections = Set<String>()
     @Published var expandedPullGroups = Set<String>()
@@ -112,7 +102,6 @@ struct Download: Identifiable {
         return latestEngine
     }
     @Published var failure = ""
-    @Published var now = Date()
     private var generation = UUID()
     private var feedCache: [UUID: (String, Feed, Date)] = [:]
     private var pageWindows: [UUID: PageWindow] = [:]
@@ -121,7 +110,8 @@ struct Download: Identifiable {
     private var pendingSave: DispatchWorkItem?
     private var clearMessage: DispatchWorkItem?
     private var refreshTimer: Timer?
-    private var iconTask: Task<Void, Never>?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var iconTasks: [UUID: (token: UUID, task: Task<Void, Never>)] = [:]
     private var lastAttempt = Date.distantPast
     private var stopped = false
     private var closeQueue: [UUID] = []
@@ -131,10 +121,16 @@ struct Download: Identifiable {
     private var pendingRemoval: UUID?
     private var finish: (() -> Void)?
     private var closing = Set<UUID>()
+    private var sleeping = Set<UUID>()
+    private var sleepKeptUntil: [UUID: Date] = [:]
+    private let sleepPolicy = TabSleepPolicy()
     private var closeSequence = CloseSequence()
-    @Published private(set) var busy = false
-    @Published private(set) var downloads: [Download] = []
-    @Published private(set) var fullScreenID: UUID?
+    @Published private(set) var busy = false {
+        didSet { sidebarPeek.isBusy = busy }
+    }
+    @Published private(set) var fullScreenID: UUID? {
+        didSet { sidebarPeek.isFullScreen = fullScreenID != nil }
+    }
     private var enteredFullScreen = false
     weak var window: NSWindow?
     var onBeforeRestartShutdown: (() throws -> Void)?
@@ -144,13 +140,13 @@ struct Download: Identifiable {
     var onSidebarDismissRequest: (() -> Void)?
     private var restartAfterShutdown = false
     private var pendingUpdateRestart = false
-    var currentDownloads: [Download] { downloads.filter { $0.spaceID == space.id } }
+    var currentDownloads: [Download] { downloadStore.downloads(in: space.id) }
     var fullScreen: Bool { fullScreenID != nil }
     var canImport: Bool {
         session.hasImported != true && FileManager.default.fileExists(atPath: store.legacy.path)
     }
     var profilePath: String { store.profiles.appendingPathComponent(space.id.uuidString).path }
-    private var transferring: Set<UUID> { Set(downloads.filter(\.active).map(\.tabID)) }
+    private var transferring: Set<UUID> { downloadStore.activeTabs }
 
     var space: Space { session.current }
     var tab: Tab? { session.active }
@@ -159,9 +155,16 @@ struct Download: Identifiable {
     var chrome: URL? { NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.google.Chrome") }
 
     init(store: SessionStore, session: Session) {
+        var initialSession = session
+        initialSession.pruneArchiveIcons()
+        let showSidebar = UserDefaults.standard.object(forKey: "showSidebar") as? Bool ?? true
         self.store = store
-        self.session = session
+        self.persistence = SessionPersistence(store: store)
+        self.sidebar = showSidebar
+        self.sidebarPeek = SidebarPeekState(docked: showSidebar)
+        self.session = initialSession
         self.updater = AppUpdater(storeDirectory: store.directory)
+        self.hoverLink.setActiveTab(initialSession.active?.id)
         self.updater.onAutomaticUpdateAvailable = { [weak self] release in
             self?.toast("Nagi \(release.version.raw) を利用できます。「Nagi について」からアップデートできます")
         }
@@ -174,32 +177,58 @@ struct Download: Identifiable {
     }
 
     func begin() {
-        do { try store.write(session, backup: true) } catch { toast("復元用のコピーを保存できません") }
+        do { try persistence.flushAndWrite(session, backup: true) } catch { toast("復元用のコピーを保存できません") }
         updater.begin()
         checkEngine()
         sweep(startup: true)
         restoreIcons()
         display()
         refresh()
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        timer.tolerance = 6
+        refreshTimer = timer
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in
+            guard let self else { return }
+            let event = pressure.data
+            if event.contains(.critical) {
+                FaviconImageCache.shared.clear()
+                self.sleepInactiveTabs(pressure: .critical)
+            } else if event.contains(.warning) {
+                FaviconImageCache.shared.clear()
+                self.sleepInactiveTabs(pressure: .warning)
+            }
+        }
+        pressure.resume()
+        memoryPressureSource = pressure
     }
 
-    private func restoreIcons() {
-        iconTask?.cancel()
-        let snapshots = session.spaces.map { space in
+    private func restoreIcons(for spaceIDs: Set<UUID>? = nil) {
+        let targets = session.spaces.filter { spaceIDs?.contains($0.id) ?? true }
+        for space in targets {
             let missing = space.savedLinks.filter { $0.icon == nil }.map { link in
                 var candidate = Tab(address: link.address)
                 candidate.id = link.id
                 return candidate
             }
-            return (space.id, space.tabs + missing, store.profile(space.id))
-        }
-        iconTask = Task { [weak self] in
-            for (id, tabs, profile) in snapshots {
+            let candidates = space.tabs + missing
+            guard candidates.contains(where: { $0.bookmarkID == nil && $0.displayIcon == nil }) else {
+                continue
+            }
+            let id = space.id
+            let profile = store.profile(id)
+            let token = UUID()
+            iconTasks[id]?.task.cancel()
+            let task = Task { [weak self] in
+                defer {
+                    if let self, self.iconTasks[id]?.token == token {
+                        self.iconTasks.removeValue(forKey: id)
+                    }
+                }
                 guard !Task.isCancelled else { return }
-                let worker = Task.detached(priority: .utility) { Favicons.lookup(tabs, profile: profile) }
+                let worker = Task.detached(priority: .utility) { Favicons.lookup(candidates, profile: profile) }
                 let matches = await withTaskCancellationHandler {
                     await worker.value
                 } onCancel: {
@@ -207,7 +236,7 @@ struct Download: Identifiable {
                 }
                 guard !Task.isCancelled, let self, !self.stopped else { return }
                 guard !matches.isEmpty, let s = self.session.spaces.firstIndex(where: { $0.id == id }) else {
-                    continue
+                    return
                 }
                 var entries = self.session.spaces[s].tabs
                 let positions = Dictionary(uniqueKeysWithValues: entries.indices.map { (entries[$0].id, $0) })
@@ -222,16 +251,21 @@ struct Download: Identifiable {
                 if links != self.session.spaces[s].savedLinks { self.session.spaces[s].bookmarks = links }
                 if entries != self.session.spaces[s].tabs { self.session.spaces[s].tabs = entries }
             }
+            iconTasks[id] = (token, task)
         }
     }
 
     func tick() {
         guard !stopped, !busy else { return }
-        now = Date()
+        let current = Date()
+        if window?.isVisible == true && window?.isMiniaturized == false {
+            clock.update(current)
+        }
         updater.check()
         checkEngine()
         sweep()
-        if now.timeIntervalSince(lastAttempt) >= 295 { refresh() }
+        sleepInactiveTabs(pressure: .normal)
+        if current.timeIntervalSince(lastAttempt) >= 295 { refresh() }
     }
 
     func checkAppUpdate(manual: Bool = false) {
@@ -340,23 +374,37 @@ struct Download: Identifiable {
 
     private func scheduleSave() {
         pendingSave?.cancel()
-        let item = DispatchWorkItem { [weak self] in self?.save() }
+        let item = DispatchWorkItem { [weak self] in self?.saveAsync() }
         pendingSave = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: item)
+    }
+
+    private func saveAsync() {
+        pendingSave = nil
+        let snapshot = session
+        persistence.enqueue(snapshot) { [weak self] generation, error in
+            Task { @MainActor [weak self] in
+                guard let self, self.persistence.isLatest(generation), !self.stopped else { return }
+                if error != nil {
+                    self.failure = "タブを保存できません。空き容量とアクセス権を確認してください。"
+                } else if !self.failure.isEmpty {
+                    self.failure = ""
+                }
+            }
+        }
     }
 
     private func save() {
+        pendingSave?.cancel()
+        pendingSave = nil
         do {
-            try store.write(session)
-            failure = ""
+            try persistence.flushAndWrite(session)
+            if !failure.isEmpty { failure = "" }
         } catch { failure = "タブを保存できません。空き容量とアクセス権を確認してください。" }
     }
 
     private func showActiveTransfer(for tabID: UUID? = nil) {
-        let transfer =
-            tabID.flatMap { id in downloads.first(where: { $0.active && $0.tabID == id }) }
-            ?? downloads.first(where: \.active)
-        guard let transfer,
+        guard let transfer = downloadStore.firstActive(for: tabID),
             let position = session.spaces.firstIndex(where: { $0.id == transfer.spaceID })
         else { return }
         switchSpace(position)
@@ -365,7 +413,7 @@ struct Download: Identifiable {
     }
 
     private func showTransferBlocked(interrupted: Set<UUID>) {
-        if let download = downloads.first(where: { interrupted.contains($0.tabID) }),
+        if let download = downloadStore.first(in: interrupted),
             let position = session.spaces.firstIndex(where: { $0.id == download.spaceID })
         {
             switchSpace(position)
@@ -373,7 +421,7 @@ struct Download: Identifiable {
             toast("終了処理中に開始されたダウンロードが中断されたため、処理を中止しました")
             return
         }
-        if let transfer = downloads.first(where: \.active),
+        if let transfer = downloadStore.firstActive(),
             let position = session.spaces.firstIndex(where: { $0.id == transfer.spaceID })
         {
             switchSpace(position)
@@ -464,8 +512,12 @@ struct Download: Identifiable {
                 let prepared = self.restartAfterShutdown ? self.updater.consumePendingInstall() : nil
                 self.restartAfterShutdown = false
                 self.updater.stop()
-                self.iconTask?.cancel()
+                for entry in self.iconTasks.values { entry.task.cancel() }
+                self.iconTasks.removeAll()
+                self.memoryPressureSource?.cancel()
+                self.memoryPressureSource = nil
                 self.refreshTimer?.invalidate()
+                FaviconImageCache.shared.clear()
                 self.onStopped?(prepared)
                 StopChromium()
             }
@@ -498,6 +550,7 @@ struct Download: Identifiable {
             }
             guard let page = pages[id] else { continue }
             waitingForClose = id
+            sleeping.remove(id)
             page.requestClose(false)
             return
         }
@@ -534,7 +587,7 @@ struct Download: Identifiable {
         let playing = Set(navigation.compactMap { $0.value.media ? $0.key : nil })
         var next = session
         let time = Date()
-        var protected = playing.union(transferring).union(closing)
+        var protected = playing.union(transferring).union(closing).union(sleeping)
         if let selected = tab?.id { protected.insert(selected) }
         for space in session.spaces {
             for id in space.expired(now: time, protected: protected) {
@@ -552,15 +605,48 @@ struct Download: Identifiable {
         }
     }
 
+    func sleepInactiveTabs(pressure: MemoryPressureLevel = .normal) {
+        guard !stopped, !busy, pages.count > 1 else { return }
+        let current = Date()
+        sleepKeptUntil = sleepKeptUntil.filter { $0.value > current && pages[$0.key] != nil }
+        let activeSpaceID = space.id
+        var loaded = [TabSleepPolicy.Candidate]()
+        loaded.reserveCapacity(pages.count)
+        for candidateSpace in session.spaces {
+            let isCurrent = candidateSpace.id == activeSpaceID
+            for item in candidateSpace.tabs where pages[item.id] != nil {
+                let nav = navigation[item.id]
+                loaded.append(
+                    TabSleepPolicy.Candidate(
+                        id: item.id, viewed: item.viewed, inActiveSpace: isCurrent,
+                        hasHistory: (nav?.back ?? false) || (nav?.forward ?? false),
+                        hasInput: nav?.hasInput ?? false))
+            }
+        }
+        var protected = Set(navigation.compactMap { $0.value.media ? $0.key : nil })
+            .union(transferring)
+            .union(closing)
+            .union(sleeping)
+            .union(pageWindows.keys)
+        if let selected = tab?.id { protected.insert(selected) }
+        if let fullScreenID { protected.insert(fullScreenID) }
+        let targets = sleepPolicy.tabsToSleep(
+            loaded: loaded, protected: protected, keptUntil: sleepKeptUntil, now: current, pressure: pressure)
+        for id in targets {
+            guard let surface = pages[id] else { continue }
+            sleeping.insert(id)
+            surface.requestClose(true)
+        }
+    }
+
     private func dispose(_ id: UUID) {
         closing.remove(id)
+        sleeping.remove(id)
+        sleepKeptUntil.removeValue(forKey: id)
         closeSequence.finish(id)
-        for index in downloads.indices where downloads[index].tabID == id && downloads[index].active {
-            if busy { interruptedTransferTabs.insert(id) }
-            let previous = downloads[index].progress
-            downloads[index].progress = .init(
-                number: previous.number, path: previous.path, received: previous.received,
-                total: previous.total, state: .failed)
+        hoverLink.remove(tabID: id)
+        if downloadStore.markTabFailed(id), busy {
+            interruptedTransferTabs.insert(id)
         }
         tokens.removeValue(forKey: id)
         pages.removeValue(forKey: id)?.closePage()
@@ -569,8 +655,11 @@ struct Download: Identifiable {
     }
 
     private func display() {
-        guard !busy, let tab, pages[tab.id] == nil else { return }
+        guard !busy, let tab else { return }
+        hoverLink.setActiveTab(tab.id)
+        guard pages[tab.id] == nil else { return }
         makePage(tab.id).navigate(tab.address)
+        sleepInactiveTabs(pressure: .normal)
     }
 
     private func makePage(_ id: UUID, in source: Space? = nil) -> WebSurface {
@@ -625,11 +714,7 @@ struct Download: Identifiable {
         guard let change = try? JSONDecoder().decode(Download.Progress.self, from: Data(value.utf8)) else {
             return
         }
-        if let index = downloads.firstIndex(where: { $0.tabID == id && $0.progress.number == change.number }) {
-            downloads[index].progress = change
-        } else {
-            downloads.insert(Download(spaceID: owner, tabID: id, progress: change), at: 0)
-        }
+        downloadStore.upsert(spaceID: owner, tabID: id, progress: change)
         if owner == space.id {
             if change.state == .done { toast("保存しました　" + URL(fileURLWithPath: change.path).lastPathComponent) }
             if change.state == .failed { toast("ダウンロードが中断されました") }
@@ -698,14 +783,17 @@ struct Download: Identifiable {
         case "title":
             let clean = value.components(separatedBy: .controlCharacters).joined(separator: " ")
             let title = String(clean.prefix(512))
-            session.spaces[s].tabs[t].title = title
-            let item = session.spaces[s].tabs[t]
-            if let pin = item.pin, !item.awayFromPin, pin.title.isEmpty || pin.title == pin.address {
-                session.spaces[s].tabs[t].pin?.title = title
+            var item = session.spaces[s].tabs[t]
+            if item.title != title { item.title = title }
+            if let pin = item.pin, !item.awayFromPin, pin.title.isEmpty || pin.title == pin.address,
+                pin.title != title
+            {
+                item.pin?.title = title
             }
+            if item != session.spaces[s].tabs[t] { session.spaces[s].tabs[t] = item }
         case "url":
             guard Address.web(value) != nil || value == "about:blank" else { return }
-            session.spaces[s].tabs[t].address = value
+            if session.spaces[s].tabs[t].address != value { session.spaces[s].tabs[t].address = value }
         case "icon":
             guard let page = pages[id], page.iconPage == value, let png = page.faviconPNG else { return }
             var item = session.spaces[s].tabs[t]
@@ -713,7 +801,7 @@ struct Download: Identifiable {
             if Address.samePage(item.address, value) { session.spaces[s].receiveBookmarkIcon(png, from: value) }
             if item != session.spaces[s].tabs[t] { session.spaces[s].tabs[t] = item }
         case "link":
-            if navigation[id]?.link != value { navigation[id]?.link = value }
+            hoverLink.update(tabID: id, link: value)
         case "transfer": receiveDownload(id, value, owner: session.spaces[s].id)
         case "fullscreen":
             if value == "1", id == tab?.id, let window {
@@ -725,10 +813,21 @@ struct Download: Identifiable {
             } else if value == "1" {
                 pages[id]?.exitFullscreen()
             }
-        case "state": navigation[id]?.updateLoading(value)
-        case "error": navigation[id]?.error = value
-        case "media": navigation[id]?.media = value == "1"
-        case "found": navigation[id]?.matches = value
+        case "state":
+            if var next = navigation[id] {
+                next.updateLoading(value)
+                if next != navigation[id] { navigation[id] = next }
+            }
+        case "error":
+            if navigation[id]?.error != value { navigation[id]?.error = value }
+        case "media":
+            let active = value == "1"
+            if navigation[id]?.media != active { navigation[id]?.media = active }
+        case "input":
+            let active = value == "1"
+            if navigation[id]?.hasInput != active { navigation[id]?.hasInput = active }
+        case "found":
+            if navigation[id]?.matches != value { navigation[id]?.matches = value }
         case "window":
             guard !busy, id == tab?.id, panel == nil, let url = Address.web(value) else { return }
             openWindow(url, in: space)
@@ -741,6 +840,10 @@ struct Download: Identifiable {
                 if session.index == s { toast("バックグラウンドで開きました") }
             }
         case "keep", "cancelClose":
+            if key == "keep", sleeping.remove(id) != nil {
+                sleepKeptUntil[id] = Date().addingTimeInterval(sleepPolicy.keepCooldown)
+                return
+            }
             closing.remove(id)
             closeSequence.finish(id)
             if id == waitingForClose {
@@ -756,15 +859,24 @@ struct Download: Identifiable {
                 toast("保存確認が必要なタブを残しました")
             }
         case "closed", "aborted":
-            if tab?.id == id {
-                endFind()
-                exitVideo(notify: false)
-            }
             if id == waitingForClose {
+                if tab?.id == id {
+                    endFind()
+                    exitVideo(notify: false)
+                }
                 dispose(id)
                 waitingForClose = nil
                 closeNext()
                 return
+            }
+            if sleeping.remove(id) != nil {
+                dispose(id)
+                if tab?.id == id { display() }
+                return
+            }
+            if tab?.id == id {
+                endFind()
+                exitVideo(notify: false)
             }
             let auto = value == "auto"
             if closeSequence.finish(id) && key == "closed" {
@@ -786,6 +898,7 @@ struct Download: Identifiable {
         sweep()
         session.switchTo(position, now: Date())
         display()
+        sleepInactiveTabs(pressure: .normal)
         resetFeed()
     }
 
@@ -865,6 +978,12 @@ struct Download: Identifiable {
         guard !busy, !closing.contains(id) else { return }
         guard !transferring.contains(id) else {
             if let child = pageWindows[id] { showDownloads(in: child.spaceID) } else { panel = .downloads }
+            return
+        }
+        if sleeping.remove(id) != nil {
+            closing.insert(id)
+            if pageWindows[id] == nil { closeSequence.begin(id, in: space.id) }
+            pages[id]?.requestClose(false)
             return
         }
         if let surface = pages[id] {
@@ -984,7 +1103,7 @@ struct Download: Identifiable {
         case .moved:
             if tab?.id == id { movedTab = (id, UUID()) }
             save()
-            restoreIcons()
+            restoreIcons(for: [destination])
             toast(name + " にピンを移しました")
         case .duplicate:
             toast(name + " には同じピンがあるため、移動しませんでした")
@@ -1019,7 +1138,7 @@ struct Download: Identifiable {
             var item = Tab(address: value, title: title, nickname: name.isEmpty ? nil : name, pinned: true)
             item.pin?.closed = true
             session.current.open(item, foreground: false, now: Date())
-            restoreIcons()
+            restoreIcons(for: [space.id])
             movedTab = (item.id, UUID())
         }
         return true
@@ -1028,21 +1147,21 @@ struct Download: Identifiable {
     func toggleSidebar() {
         let wasPeeking = isSidebarPeeking
         animateSidebarTransition = !wasPeeking
-        if !sidebar { isSidebarPeeking = false }
+        if !sidebar { sidebarPeek.isPeeking = false }
         sidebar.toggle()
     }
 
     func setSidebarPeeking(_ value: Bool) {
         let target = value && !sidebar && !fullScreen && !busy && panel == nil
-        guard isSidebarPeeking != target else { return }
-        isSidebarPeeking = target
+        guard sidebarPeek.isPeeking != target else { return }
+        sidebarPeek.isPeeking = target
     }
 
     func dismissSidebarPeek() {
         if let handler = onSidebarDismissRequest {
             handler()
-        } else if isSidebarPeeking {
-            isSidebarPeeking = false
+        } else if sidebarPeek.isPeeking {
+            sidebarPeek.isPeeking = false
         }
     }
 
@@ -1175,8 +1294,7 @@ extension Browser {
     func cancel(_ item: Download) { pages[item.tabID]?.cancelDownload(item.progress.number) }
 
     func clearDownloads() {
-        let id = space.id
-        downloads.removeAll { $0.spaceID == id && !$0.active }
+        downloadStore.clearFinished(in: space.id)
     }
 
     func rename(_ id: UUID, to name: String) {
@@ -1187,9 +1305,8 @@ extension Browser {
 
     func forget(_ id: UUID?) {
         session.current.archive.removeAll { id == nil || id == $0.id }
-        pendingSave?.cancel()
         save()
-        do { try store.write(session, backup: true) } catch { toast("復元用のコピーを更新できません") }
+        do { try persistence.flushAndWrite(session, backup: true) } catch { toast("復元用のコピーを更新できません") }
     }
 
     func copyTab(_ item: Tab, to destination: UUID) {
@@ -1264,7 +1381,7 @@ extension Browser {
             toast("タブを閉じています。完了してから削除してください")
             return false
         }
-        guard !downloads.contains(where: { $0.active && $0.spaceID == id }),
+        guard !downloadStore.hasActiveDownload(in: id),
             !pageWindows.values.contains(where: { $0.spaceID == id }), !IsProfileOpen(store.profile(id).path)
         else {
             toast("このスペースの別ウインドウやダウンロードを終了してから削除してください")
@@ -1277,15 +1394,22 @@ extension Browser {
         let wasCurrent = space.id == id
         let folder: URL
         do {
-            let result = try store.stageRemoval(id, from: session, now: Date())
-            folder = result.1
             pendingSave?.cancel()
+            pendingSave = nil
+            let currentSession = session
+            let result = try persistence.flush {
+                try store.stageRemoval(id, from: currentSession, now: Date())
+            }
+            folder = result.1
             session = result.0
+            pendingSave?.cancel()
+            pendingSave = nil
         } catch {
             toast("スペースを削除できませんでした。保存先の空き容量とアクセス権を確認してください")
             return
         }
-        downloads.removeAll { $0.spaceID == id }
+        iconTasks.removeValue(forKey: id)?.task.cancel()
+        downloadStore.removeAll(in: id)
         feedCache.removeValue(forKey: id)
         if wasCurrent { resetFeed() }
         if HasProfileContext(store.profile(id).path) {
@@ -1303,7 +1427,7 @@ extension Browser {
     func unshelve(_ id: UUID) {
         endFind()
         session.unshelve(id, now: Date())
-        restoreIcons()
+        restoreIcons(for: [id])
         panel = nil
         display()
         resetFeed()
@@ -1314,9 +1438,15 @@ extension Browser {
         do {
             var next = session
             try next.applyGroups(plan, currentSpace: currentSpace, now: Date())
-            try store.write(next)
+            pendingSave?.cancel()
+            pendingSave = nil
+            try persistence.flushAndWrite(next)
             session = next
-            restoreIcons()
+            pendingSave?.cancel()
+            pendingSave = nil
+            let affected: Set<UUID> =
+                currentSpace ? [space.id] : Set(session.spaces.suffix(plan.count).map(\.id))
+            restoreIcons(for: affected)
             panel = nil
             toast(currentSpace ? "\(plan[0].count) 件を追加しました" : "\(plan.count) 個のスペースを追加しました")
             return true
@@ -1328,7 +1458,7 @@ extension Browser {
         do {
             let previous = try store.decode(store.legacy)
             try session.importTabs(previous, now: Date())
-            restoreIcons()
+            restoreIcons(for: Set(session.spaces.suffix(previous.spaces.count).map(\.id)))
             panel = nil
             endFind()
             display()

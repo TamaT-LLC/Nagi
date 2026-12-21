@@ -213,9 +213,16 @@ struct Sidebar: View {
                         .vertical, 5)
             }
             let limit = label == "自分の PR" ? 3 : 2
+            let activeTab = current.active
             ForEach(items.prefix(browser.expandedPullGroups.contains(label) ? items.count : limit)) { pull in
+                let isSelected: Bool = {
+                    guard let activeTab, let pullURL = Address.web(pull.url), activeTab.matches(pullURL) else {
+                        return false
+                    }
+                    return current.matches(pull.url) == activeTab.id
+                }()
                 PullLine(
-                    pull: pull, selected: current.selected != nil && current.matches(pull.url) == current.selected,
+                    pull: pull, selected: isSelected,
                     accent: theme.accent
                 ) { browser.openPull(pull) }
                 .sidebarItem(.pull(pull.url))
@@ -389,15 +396,25 @@ struct TabLine: View {
                         .padding(.trailing, 6)
                 }
             } else if !item.pinned, browser.space.hours > 0 {
-                let left = Double(browser.space.hours) * 3600 - browser.now.timeIntervalSince(item.viewed)
-                if left < 7200 {
-                    Text("\(max(1,Int(ceil(left/60))))分").font(.caption2).opacity(0.6).padding(.trailing, 8)
-                }
+                TabCountdownView(clock: browser.clock, viewed: item.viewed, hours: browser.space.hours)
             }
         }
         .background(.white.opacity(selected ? 0.16 : hover ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 9))
         .onHover { hover = $0 }
         .modifier(TabActions(browser: browser, item: item))
+    }
+}
+
+private struct TabCountdownView: View {
+    @ObservedObject var clock: ClockStore
+    let viewed: Date
+    let hours: Int
+
+    var body: some View {
+        let left = Double(hours) * 3600 - clock.now.timeIntervalSince(viewed)
+        if left < 7200 {
+            Text("\(max(1, Int(ceil(left / 60))))分").font(.caption2).opacity(0.6).padding(.trailing, 8)
+        }
     }
 }
 

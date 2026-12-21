@@ -70,7 +70,7 @@ cmake -S "$cef" -B "$build" -DPROJECT_ARCH=arm64 -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS:STRING="\"$cef_map\"" -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" > "$work/configure.log" 2>&1 || { cat "$work/configure.log"; exit 1; }
 cmake --build "$build" --target libcef_dll_wrapper --parallel 8 > "$work/compile.log" 2>&1 || { tail -60 "$work/compile.log"; exit 1; }
 wrapper="$build/libcef_dll_wrapper/libcef_dll_wrapper.a"
-flags=("$cef_map" -std=c++20 -arch arm64 -mmacosx-version-min=14.0 -DNDEBUG -DCEF_USE_SANDBOX -I"$cef" -fno-rtti -fno-exceptions -Wall -Werror)
+flags=("$cef_map" -std=c++20 -O2 -arch arm64 -mmacosx-version-min=14.0 -DNDEBUG -DCEF_USE_SANDBOX -I"$cef" -fno-rtti -fno-exceptions -Wall -Werror)
 if [[ ! -e "$work/Helper" || "$wrapper" -nt "$work/Helper" || "$cef/tests/cefsimple/process_helper_mac.cc" -nt "$work/Helper" ]]; then
   clang++ "${flags[@]}" "$cef/tests/cefsimple/process_helper_mac.cc" "$wrapper" \
     -framework AppKit -framework IOSurface -o "$work/Helper"

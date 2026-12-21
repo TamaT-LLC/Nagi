@@ -40,6 +40,7 @@ struct ExtensionsPanel: View {
 
 struct DownloadsPanel: View {
     @ObservedObject var browser: Browser
+    @ObservedObject var downloadStore: DownloadStore
     private func size(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
 
     private func details(_ record: Download.Progress) -> String {
@@ -53,7 +54,7 @@ struct DownloadsPanel: View {
     }
 
     var body: some View {
-        let rows = browser.currentDownloads
+        let rows = downloadStore.downloads(in: browser.space.id)
         VStack(alignment: .leading, spacing: 15) {
             HStack {
                 Text("ダウンロード").font(.title2.bold())

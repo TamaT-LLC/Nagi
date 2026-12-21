@@ -1,6 +1,6 @@
 import Foundation
 
-enum SearchProvider: String, Codable, CaseIterable {
+enum SearchProvider: String, Codable, CaseIterable, Sendable {
     case google = "Google"
     case duck = "DuckDuckGo"
     case bing = "Bing"
@@ -108,14 +108,14 @@ enum WindowDestination: Equatable {
     }
 }
 
-struct PinnedPage: Codable, Equatable {
+struct PinnedPage: Codable, Equatable, Sendable {
     let address: String
     var title: String
     var icon: Data?
     var closed = false
 }
 
-struct Tab: Codable, Identifiable, Equatable {
+struct Tab: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
     var address: String {
         didSet {
@@ -237,22 +237,29 @@ struct Tab: Codable, Identifiable, Equatable {
         if address == "about:blank" { return "空白のタブ" }
         return title.isEmpty || title == address ? host : title
     }
+
+    func matches(_ request: URL) -> Bool {
+        guard let url = Address.web(address), url.scheme == request.scheme, url.host == request.host,
+            url.port == request.port
+        else { return false }
+        return url.path == request.path || url.path.hasPrefix(request.path + "/")
+    }
 }
 
-struct Archived: Codable, Identifiable {
+struct Archived: Codable, Identifiable, Sendable {
     var tab: Tab
     var time: Date
     var automatic: Bool
     var id: UUID { tab.id }
 }
 
-enum Palette: Int, Codable, CaseIterable {
+enum Palette: Int, Codable, CaseIterable, Sendable {
     case bay, dusk, dawn, pine
     var symbol: String { ["water.waves", "moon.stars", "sun.horizon", "mountain.2"][rawValue] }
     var name: String { ["凪", "薄暮", "朝焼け", "深緑"][rawValue] }
 }
 
-struct Bookmark: Codable, Identifiable, Equatable {
+struct Bookmark: Codable, Identifiable, Equatable, Sendable {
     var id = UUID()
     var address: String
     var title: String
@@ -264,7 +271,8 @@ struct Bookmark: Codable, Identifiable, Equatable {
     }
 }
 
-struct Space: Codable, Identifiable {
+struct Space: Codable, Identifiable, Sendable {
+    static let archiveIconRetention = 20
     var id = UUID()
     var name: String
     var palette: Palette
@@ -441,10 +449,19 @@ struct Space: Codable, Identifiable {
             if tab.pinned { entry.pageIcon = tab.pageIcon }
             archive.insert(Archived(tab: entry, time: now, automatic: automatic), at: 0)
             if archive.count > 500 { archive.removeLast(archive.count - 500) }
+            pruneArchiveIcons()
         }
         if selected == id {
             selected = nil
             if !automatic { select(lastOpen?.id, now: now) }
+        }
+    }
+
+    mutating func pruneArchiveIcons() {
+        guard archive.count > Self.archiveIconRetention else { return }
+        for i in Self.archiveIconRetention..<archive.count {
+            if archive[i].tab.pageIcon != nil { archive[i].tab.pageIcon = nil }
+            if archive[i].tab.pin?.icon != nil { archive[i].tab.pin?.icon = nil }
         }
     }
 
@@ -484,16 +501,11 @@ struct Space: Codable, Identifiable {
 
     func matches(_ requestURL: String) -> UUID? {
         guard let request = Address.web(requestURL) else { return nil }
-        return tabs.first { item in
-            guard let url = Address.web(item.address), url.scheme == request.scheme, url.host == request.host,
-                url.port == request.port
-            else { return false }
-            return url.path == request.path || url.path.hasPrefix(request.path + "/")
-        }?.id
+        return tabs.first { $0.matches(request) }?.id
     }
 }
 
-struct Session: Codable {
+struct Session: Codable, Sendable {
     var spaces = [Space(name: "Work", palette: .bay, github: true), Space(name: "Personal", palette: .dusk)]
     var index = 0
     var stored: [Space]?
@@ -600,6 +612,14 @@ struct Session: Codable {
         switchTo(first + previous.index, now: now)
     }
 
+    mutating func pruneArchiveIcons() {
+        for i in spaces.indices { spaces[i].pruneArchiveIcons() }
+        if var hidden = stored {
+            for i in hidden.indices { hidden[i].pruneArchiveIcons() }
+            stored = hidden
+        }
+    }
+
     mutating func separateFolderPins(now: Date) {
         for i in spaces.indices { spaces[i].separateFolderPins(now: now) }
         if var hidden = stored {
@@ -651,7 +671,7 @@ struct Session: Codable {
     }
 }
 
-struct SessionStore {
+struct SessionStore: Sendable {
     let directory: URL
     var file: URL { directory.appendingPathComponent("Session.json") }
     var previous: URL { directory.appendingPathComponent("Session.previous.json") }
@@ -706,6 +726,61 @@ struct SessionStore {
         let data = try JSONEncoder().encode(session)
         try data.write(to: target, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+    }
+}
+
+final class SessionPersistence: @unchecked Sendable {
+    private let store: SessionStore
+    private let queue = DispatchQueue(label: "local.nagi.session.save", qos: .utility)
+    private let lock = NSLock()
+    private var latestGeneration: UInt64 = 0
+
+    init(store: SessionStore) {
+        self.store = store
+    }
+
+    func isLatest(_ generation: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation == latestGeneration
+    }
+
+    @discardableResult
+    func enqueue(_ session: Session, completion: @escaping @Sendable (UInt64, Error?) -> Void) -> UInt64 {
+        lock.lock()
+        latestGeneration &+= 1
+        let generation = latestGeneration
+        lock.unlock()
+        queue.async { [store] in
+            if !self.isLatest(generation) { return }
+            do {
+                try store.write(session)
+                completion(generation, nil)
+            } catch {
+                completion(generation, error)
+            }
+        }
+        return generation
+    }
+
+    func flushAndWrite(_ session: Session, backup: Bool = false) throws {
+        if !backup {
+            lock.lock()
+            latestGeneration &+= 1
+            lock.unlock()
+        }
+        try queue.sync {
+            try store.write(session, backup: backup)
+        }
+    }
+
+    func flush<T>(_ operation: () throws -> T) throws -> T {
+        lock.lock()
+        latestGeneration &+= 1
+        lock.unlock()
+        return try queue.sync {
+            try operation()
+        }
     }
 }
 

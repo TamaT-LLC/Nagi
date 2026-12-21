@@ -6,6 +6,7 @@ final class PageWindow: NSObject, PageNavigation, NSWindowDelegate {
     let window: NSWindow
     let spaceID: UUID
     let surface: WebSurface
+    let hoverLink = HoverLinkStore()
     @Published private(set) var item: Tab
     @Published private(set) var state = NavigationState(loading: true)
     @Published private(set) var locationRequest = 0
@@ -24,6 +25,7 @@ final class PageWindow: NSObject, PageNavigation, NSWindowDelegate {
         self.spaceID = spaceID
         self.surface = surface
         item = tab
+        hoverLink.setActiveTab(tab.id)
         let parent = NSApp.keyWindow ?? owner.window
         let screen =
             parent?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
@@ -92,16 +94,27 @@ final class PageWindow: NSObject, PageNavigation, NSWindowDelegate {
         switch key {
         case "url":
             guard value == "about:blank" || Address.web(value) != nil else { return }
-            item.address = value
-            window.title = item.host + " — Nagi"
+            if item.address != value {
+                item.address = value
+                window.title = item.host + " — Nagi"
+            }
         case "title":
-            item.title = String(
+            let clean = String(
                 value.components(separatedBy: .controlCharacters).joined(separator: " ").prefix(512))
-            window.title = item.label + " — Nagi"
-        case "state": state.updateLoading(value)
-        case "error": state.error = value
-        case "link": if state.link != value { state.link = value }
-        case "found": state.matches = value
+            if item.title != clean {
+                item.title = clean
+                window.title = item.label + " — Nagi"
+            }
+        case "state":
+            var next = state
+            next.updateLoading(value)
+            if next != state { state = next }
+        case "error":
+            if state.error != value { state.error = value }
+        case "link":
+            hoverLink.update(tabID: item.id, link: value)
+        case "found":
+            if state.matches != value { state.matches = value }
         case "fullscreen": setVideo(value == "1")
         default: break
         }
@@ -159,6 +172,18 @@ final class PageWindow: NSObject, PageNavigation, NSWindowDelegate {
     }
 }
 
+private struct TabDownloadIndicator: View {
+    @ObservedObject var store: DownloadStore
+    let tabID: UUID
+    let action: () -> Void
+
+    var body: some View {
+        if store.hasActiveDownload(for: tabID) {
+            IconButton("arrow.down.circle.fill", "ダウンロード中  ⇧⌘J", action: action)
+        }
+    }
+}
+
 private struct PageWindowView: View {
     @ObservedObject var model: PageWindow
     @ObservedObject var browser: Browser
@@ -174,10 +199,8 @@ private struct PageWindowView: View {
                                 .foregroundStyle(.secondary).help(space.name).accessibilityLabel(space.name)
                         }
                     }
-                    if browser.downloads.contains(where: { $0.tabID == model.item.id && $0.active }) {
-                        IconButton("arrow.down.circle.fill", "ダウンロード中  ⇧⌘J") {
-                            browser.showDownloads(in: model.spaceID)
-                        }
+                    TabDownloadIndicator(store: browser.downloadStore, tabID: model.item.id) {
+                        browser.showDownloads(in: model.spaceID)
                     }
                     IconButton("doc.on.doc", "URL をコピー  ⇧⌘C") { browser.copyAddress(model.item.address) }
                     IconButton("plus.square.on.square", "元のスペースの新しいタブで開く") {

@@ -1,19 +1,47 @@
+import AppKit
 import CryptoKit
 import Foundation
 import ImageIO
 import SQLite3
 
+@MainActor
+final class FaviconImageCache {
+    static let shared = FaviconImageCache()
+    private let cache = NSCache<NSData, NSImage>()
+
+    init(countLimit: Int = 256, totalCostLimit: Int = 8 * 1024 * 1024) {
+        cache.countLimit = countLimit
+        cache.totalCostLimit = totalCostLimit
+    }
+
+    func image(for data: Data?) -> NSImage? {
+        guard let data, !data.isEmpty else { return nil }
+        let key = data as NSData
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let decoded = NSImage(data: data) else { return nil }
+        let pixelBytes = max(1, Int(decoded.size.width * decoded.size.height * 4))
+        cache.setObject(decoded, forKey: key, cost: data.count + pixelBytes)
+        return decoded
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
+}
+
 enum Favicons {
     static func validPNG(_ data: Data) -> Bool {
-        guard data.count <= 131072, data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
-            let source = CGImageSourceCreateWithData(data as CFData, nil),
-            CGImageSourceGetCount(source) == 1,
-            let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-            let width = info[kCGImagePropertyPixelWidth] as? Int,
-            let height = info[kCGImagePropertyPixelHeight] as? Int,
-            (1...128).contains(width), (1...128).contains(height)
-        else { return false }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil) != nil
+        autoreleasepool {
+            guard data.count <= 131072, data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]),
+                let source = CGImageSourceCreateWithData(data as CFData, nil),
+                CGImageSourceGetCount(source) == 1,
+                let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                let width = info[kCGImagePropertyPixelWidth] as? Int,
+                let height = info[kCGImagePropertyPixelHeight] as? Int,
+                (1...128).contains(width), (1...128).contains(height)
+            else { return false }
+            return CGImageSourceCreateImageAtIndex(source, 0, nil) != nil
+        }
     }
 
     // Arc の既存キャッシュのファイル名は、URL ではなくサイドバー項目 ID の MD5。
